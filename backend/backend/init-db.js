@@ -15,50 +15,60 @@ async function initializeDatabase() {
     ssl: { rejectUnauthorized: false }
   });
 
-  const client = await pool.connect();
+  let client;
 
   try {
+    client = await pool.connect();
     await client.query("BEGIN");
 
-    // Remove old empty database tables.
-    await client.query(`
-      DROP TABLE IF EXISTS
-        listing_images,
-        listings,
-        saved_advertisements,
-        seller_profiles,
-        advertisement_images,
-        advertisements,
-        users,
-        categories
-      CASCADE;
-    `);
-
-    // Read the current database schema.
     const schemaPath = path.join(__dirname, "schema.sql");
     const schema = fs.readFileSync(schemaPath, "utf8");
 
-    // Create all tables using the new schema.
     await client.query(schema);
+
+    // Safely update an existing users table.
+    await client.query(`
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS google_id TEXT,
+        ADD COLUMN IF NOT EXISTS email VARCHAR(255),
+        ADD COLUMN IF NOT EXISTS city VARCHAR(100) DEFAULT 'Addis Ababa',
+        ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(30)
+          NOT NULL DEFAULT 'google';
+    `);
+
+    // Allow registration without a password.
+    await client.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1
+          FROM information_schema.columns
+          WHERE table_name = 'users'
+            AND column_name = 'password_hash'
+        ) THEN
+          ALTER TABLE users
+          ALTER COLUMN password_hash DROP NOT NULL;
+        END IF;
+      END $$;
+    `);
+
+    await client.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id
+      ON users(google_id);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email
+      ON users(email);
+    `);
 
     await client.query("COMMIT");
 
-    console.log(
-      "LIYU GEBEYA database initialized successfully."
-    );
-
+    console.log("LIYU GEBEYA database initialized successfully.");
   } catch (error) {
-    await client.query("ROLLBACK");
-
-    console.error(
-      "Database initialization failed:",
-      error.message
-    );
-
+    if (client) await client.query("ROLLBACK");
+    console.error("Database initialization failed:", error.message);
     throw error;
-
   } finally {
-    client.release();
+    if (client) client.release();
     await pool.end();
   }
 }
