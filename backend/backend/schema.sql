@@ -7,10 +7,13 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 -- 1. Users
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    google_id TEXT UNIQUE,
     full_name VARCHAR(150) NOT NULL,
     phone_number VARCHAR(30) UNIQUE NOT NULL,
-    password_hash TEXT NOT NULL,
+    email VARCHAR(255) UNIQUE,
+    city VARCHAR(100) DEFAULT 'Addis Ababa',
     profile_image TEXT,
+    auth_provider VARCHAR(30) NOT NULL DEFAULT 'google',
     is_verified BOOLEAN DEFAULT FALSE,
     is_active BOOLEAN DEFAULT TRUE,
     created_at TIMESTAMPTZ DEFAULT NOW(),
@@ -43,7 +46,7 @@ CREATE TABLE IF NOT EXISTS advertisements (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 4. Advertisement photos (maximum 5 per advertisement)
+-- 4. Advertisement photos (maximum 5)
 CREATE TABLE IF NOT EXISTS advertisement_images (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     advertisement_id UUID NOT NULL
@@ -70,7 +73,7 @@ CREATE TABLE IF NOT EXISTS saved_advertisements (
     PRIMARY KEY (user_id, advertisement_id)
 );
 
--- 7. Insert the 9 main home categories
+-- 7. Main home categories
 INSERT INTO categories (name, icon, display_order)
 VALUES
 ('Houses', '🏠', 1),
@@ -84,7 +87,7 @@ VALUES
 ('Free', '🎁', 9)
 ON CONFLICT (name) DO NOTHING;
 
--- 8. Useful indexes
+-- 8. Indexes
 CREATE INDEX IF NOT EXISTS idx_ads_category
 ON advertisements(category_id);
 
