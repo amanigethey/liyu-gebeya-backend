@@ -102,32 +102,29 @@ app.get("/db-health", async (req, res) => {
   }
 });
 
-app.get("/db-tables", async (req, res) => {
+
+app.get("/db-counts", async (req, res) => {
   try {
     const result = await pool.query(`
-      SELECT table_name
-      FROM information_schema.tables
-      WHERE table_schema = 'public'
-      ORDER BY table_name
+      SELECT
+        (SELECT COUNT(*) FROM users) AS users,
+        (SELECT COUNT(*) FROM listings) AS listings,
+        (SELECT COUNT(*) FROM listing_images) AS images
     `);
 
     res.json({
       success: true,
-      tables: result.rows.map(row => row.table_name)
+      counts: {
+        users: Number(result.rows[0].users),
+        listings: Number(result.rows[0].listings),
+        images: Number(result.rows[0].images)
+      }
     });
   } catch (error) {
-    console.error(error.message);
-    res.status(500).json({ success: false });
+    console.error("Database count error:", error.message);
+    res.status(500).json({
+      success: false,
+      message: "Could not count database records"
+    });
   }
 });
-
-initializeDatabase()
-  .then(() => {
-    app.listen(PORT, "0.0.0.0", () => {
-      console.log(`LIYU GEBEYA API running on port ${PORT}`);
-    });
-  })
-  .catch((error) => {
-    console.error("Database initialization failed:", error.message);
-    process.exit(1);
-  });
