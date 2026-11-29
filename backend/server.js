@@ -128,3 +128,18 @@ app.get("/db-counts", async (req, res) => {
     });
   }
 });
+
+async function startServer() {
+  try {
+    await initializeDatabase();
+
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(`LIYU GEBEYA API running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error("Server startup failed:", error.message);
+    process.exit(1);
+  }
+}
+
+startServer();
