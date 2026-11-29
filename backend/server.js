@@ -2,6 +2,8 @@
 const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
+const fs = require("fs");
+const path = require("path");
 require("dotenv").config();
 
 const app = express();
@@ -22,6 +24,65 @@ pool.on("error", (err) => {
   console.error("PostgreSQL error:", err.message);
 });
 
+// Initialize database safely before starting the API.
+async function initializeDatabase() {
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    const schemaPath = path.join(__dirname, "schema.sql");
+    const schema = fs.readFileSync(schemaPath, "utf8");
+
+    await client.query(schema);
+
+    await client.query(`
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS google_id TEXT,
+        ADD COLUMN IF NOT EXISTS email VARCHAR(255),
+        ADD COLUMN IF NOT EXISTS city VARCHAR(100)
+          DEFAULT 'Addis Ababa',
+        ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(30)
+          NOT NULL DEFAULT 'google';
+    `);
+
+    await client.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1
+          FROM information_schema.columns
+          WHERE table_schema = current_schema()
+            AND table_name = 'users'
+            AND column_name = 'password_hash'
+        ) THEN
+          ALTER TABLE users
+          ALTER COLUMN password_hash DROP NOT NULL;
+        END IF;
+      END $$;
+    `);
+
+    await client.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id
+      ON users(google_id);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email
+      ON users(email);
+    `);
+
+    await client.query("COMMIT");
+
+    console.log(
+      "LIYU GEBEYA database initialized successfully."
+    );
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 // Welcome endpoint
 app.get("/", (req, res) => {
   res.json({
@@ -30,7 +91,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// Backend health check
+// Backend health
 app.get("/health", (req, res) => {
   res.json({
     success: true,
@@ -38,7 +99,7 @@ app.get("/health", (req, res) => {
   });
 });
 
-// Database health check
+// Database health
 app.get("/db-health", async (req, res) => {
   try {
     const result = await pool.query(
@@ -88,10 +149,10 @@ app.get("/db-counts", async (req, res) => {
   }
 });
 
-// Start server
+// Start only after database initialization succeeds.
 async function startServer() {
   try {
-    await pool.query("SELECT 1");
+    await initializeDatabase();
 
     app.listen(PORT, "0.0.0.0", () => {
       console.log(
@@ -100,7 +161,7 @@ async function startServer() {
     });
   } catch (error) {
     console.error(
-      "Server startup failed:",
+      "Database or server startup failed:",
       error.message
     );
 
