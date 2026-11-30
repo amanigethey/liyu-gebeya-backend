@@ -38,6 +38,8 @@ async function initializeDatabase() {
     await client.query(`
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS google_id TEXT,
+        ADD COLUMN IF NOT EXISTS full_name VARCHAR(150),
+        ADD COLUMN IF NOT EXISTS phone_number VARCHAR(30),
         ADD COLUMN IF NOT EXISTS email VARCHAR(255),
         ADD COLUMN IF NOT EXISTS city VARCHAR(100)
           DEFAULT 'Addis Ababa',
@@ -120,28 +122,6 @@ app.get("/db-health", async (req, res) => {
   }
 });
 
-// Temporary diagnostic endpoint to inspect existing table columns
-app.get("/db-inspect", async (req, res) => {
-  try {
-    const tables = await pool.query(`
-      SELECT table_name, column_name, data_type
-      FROM information_schema.columns
-      WHERE table_schema = current_schema()
-      ORDER BY table_name, ordinal_position
-    `);
-
-    res.json({
-      success: true,
-      columns: tables.rows
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
-  }
-});
-
 // Database record counts
 app.get("/db-counts", async (req, res) => {
   try {
@@ -170,22 +150,24 @@ app.get("/db-counts", async (req, res) => {
   }
 });
 
-// Start server and log any initialization warning without crashing
+// Start only after database initialization succeeds.
 async function startServer() {
   try {
     await initializeDatabase();
+
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(
+        `LIYU GEBEYA API running on port ${PORT}`
+      );
+    });
   } catch (error) {
     console.error(
-      "Database initialization warning:",
+      "Database or server startup failed:",
       error.message
     );
-  }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(
-      `LIYU GEBEYA API running on port ${PORT}`
-    );
-  });
+    process.exit(1);
+  }
 }
 
 startServer();
