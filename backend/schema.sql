@@ -1,10 +1,10 @@
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE TABLE IF NOT EXISTS users (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  id BIGSERIAL PRIMARY KEY,
   google_id TEXT UNIQUE,
-  full_name VARCHAR(150) NOT NULL,
-  phone_number VARCHAR(30) UNIQUE NOT NULL,
+  full_name VARCHAR(150),
+  phone_number VARCHAR(30) UNIQUE,
   email VARCHAR(255) UNIQUE,
   city VARCHAR(100) DEFAULT 'Addis Ababa',
   profile_image TEXT,
@@ -25,8 +25,8 @@ CREATE TABLE IF NOT EXISTS categories (
 );
 
 CREATE TABLE IF NOT EXISTS advertisements (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
   category_id INTEGER REFERENCES categories(id),
   title VARCHAR(200) NOT NULL,
   description TEXT,
@@ -40,24 +40,24 @@ CREATE TABLE IF NOT EXISTS advertisements (
 );
 
 CREATE TABLE IF NOT EXISTS advertisement_images (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  advertisement_id UUID NOT NULL REFERENCES advertisements(id) ON DELETE CASCADE,
+  id BIGSERIAL PRIMARY KEY,
+  advertisement_id BIGINT NOT NULL REFERENCES advertisements(id) ON DELETE CASCADE,
   image_url TEXT NOT NULL,
   display_order INTEGER DEFAULT 0,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS seller_profiles (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT UNIQUE REFERENCES users(id) ON DELETE CASCADE,
   business_name VARCHAR(150),
   description TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS saved_advertisements (
-  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
-  advertisement_id UUID REFERENCES advertisements(id) ON DELETE CASCADE,
+  user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
+  advertisement_id BIGINT REFERENCES advertisements(id) ON DELETE CASCADE,
   created_at TIMESTAMPTZ DEFAULT NOW(),
   PRIMARY KEY (user_id, advertisement_id)
 );
