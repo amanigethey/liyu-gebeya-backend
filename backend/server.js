@@ -1,4 +1,3 @@
-
 const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
@@ -121,6 +120,28 @@ app.get("/db-health", async (req, res) => {
   }
 });
 
+// Temporary diagnostic endpoint to inspect existing table columns
+app.get("/db-inspect", async (req, res) => {
+  try {
+    const tables = await pool.query(`
+      SELECT table_name, column_name, data_type
+      FROM information_schema.columns
+      WHERE table_schema = current_schema()
+      ORDER BY table_name, ordinal_position
+    `);
+
+    res.json({
+      success: true,
+      columns: tables.rows
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
 // Database record counts
 app.get("/db-counts", async (req, res) => {
   try {
@@ -149,24 +170,22 @@ app.get("/db-counts", async (req, res) => {
   }
 });
 
-// Start only after database initialization succeeds.
+// Start server and log any initialization warning without crashing
 async function startServer() {
   try {
     await initializeDatabase();
-
-    app.listen(PORT, "0.0.0.0", () => {
-      console.log(
-        `LIYU GEBEYA API running on port ${PORT}`
-      );
-    });
   } catch (error) {
     console.error(
-      "Database or server startup failed:",
+      "Database initialization warning:",
       error.message
     );
-
-    process.exit(1);
   }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(
+      `LIYU GEBEYA API running on port ${PORT}`
+    );
+  });
 }
 
 startServer();
