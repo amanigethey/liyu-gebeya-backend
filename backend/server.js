@@ -92,6 +92,7 @@ async function initializeDatabase() {
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS google_id TEXT,
         ADD COLUMN IF NOT EXISTS full_name VARCHAR(150),
+        ADD COLUMN IF NOT EXISTS display_name VARCHAR(150),
         ADD COLUMN IF NOT EXISTS phone_number VARCHAR(30),
         ADD COLUMN IF NOT EXISTS email VARCHAR(255),
         ADD COLUMN IF NOT EXISTS city VARCHAR(100) DEFAULT 'Addis Ababa',
@@ -119,7 +120,21 @@ async function initializeDatabase() {
         ) THEN
           ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
         END IF;
+
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'display_name'
+        ) THEN
+          ALTER TABLE users ALTER COLUMN display_name DROP NOT NULL;
+          ALTER TABLE users ALTER COLUMN display_name SET DEFAULT 'Liyu User';
+        END IF;
       END $$;
+    `);
+
+    await client.query(`
+      UPDATE users
+      SET display_name = COALESCE(NULLIF(full_name, ''), NULLIF(phone_number, ''), SPLIT_PART(email, '@', 1), 'Liyu User')
+      WHERE display_name IS NULL;
     `);
 
     await client.query(`
@@ -167,13 +182,17 @@ app.get("/db-counts", async (req, res) => {
 });
 
 app.post("/auth/google", rateLimit(20, 60000), async (req, res) => {
-  const { googleId, email, fullName, profileImage, city } = req.body || {};
+  const { googleId, email, fullName, displayName, profileImage, city } = req.body || {};
   if (!googleId || !email) {
     return res.status(400).json({ success: false, message: "googleId and email are required" });
   }
   const normalizedEmail = String(email).trim().toLowerCase();
   const normalizedGoogleId = String(googleId).trim();
-  const cleanName = fullName && String(fullName).trim() ? String(fullName).trim() : null;
+  const rawName = fullName || displayName;
+  const cleanName =
+    rawName && String(rawName).trim()
+      ? String(rawName).trim()
+      : normalizedEmail.split("@")[0] || "Liyu User";
   const cleanPhoto = profileImage && String(profileImage).trim() ? String(profileImage).trim() : null;
   const cleanCity = city && String(city).trim() ? String(city).trim() : "Addis Ababa";
 
@@ -188,18 +207,21 @@ app.post("/auth/google", rateLimit(20, 60000), async (req, res) => {
     if (existing.rows.length > 0) {
       userRes = await client.query(
         `UPDATE users
-         SET google_id = COALESCE(google_id, $1), email = COALESCE(email, $2),
-             full_name = COALESCE($3, full_name), profile_image = COALESCE($4, profile_image),
+         SET google_id = COALESCE(google_id, $1),
+             email = COALESCE(email, $2),
+             full_name = COALESCE($3, full_name),
+             display_name = COALESCE($3, display_name, 'Liyu User'),
+             profile_image = COALESCE($4, profile_image),
              updated_at = NOW()
          WHERE id = $5
-         RETURNING id, google_id, full_name, phone_number, email, city, profile_image, auth_provider`,
+         RETURNING id, google_id, full_name, display_name, phone_number, email, city, profile_image, auth_provider`,
         [normalizedGoogleId, normalizedEmail, cleanName, cleanPhoto, existing.rows[0].id]
       );
     } else {
       userRes = await client.query(
-        `INSERT INTO users (google_id, email, full_name, profile_image, city, auth_provider)
-         VALUES ($1, $2, $3, $4, $5, 'google')
-         RETURNING id, google_id, full_name, phone_number, email, city, profile_image, auth_provider`,
+        `INSERT INTO users (google_id, email, full_name, display_name, profile_image, city, auth_provider)
+         VALUES ($1, $2, $3, $3, $4, $5, 'google')
+         RETURNING id, google_id, full_name, display_name, phone_number, email, city, profile_image, auth_provider`,
         [normalizedGoogleId, normalizedEmail, cleanName, cleanPhoto, cleanCity]
       );
     }
@@ -217,12 +239,14 @@ app.post("/auth/google", rateLimit(20, 60000), async (req, res) => {
 });
 
 app.post("/auth/phone", rateLimit(20, 60000), async (req, res) => {
-  const { phoneNumber, fullName, email, city } = req.body || {};
+  const { phoneNumber, fullName, displayName, email, city } = req.body || {};
   if (!phoneNumber || String(phoneNumber).trim().length < 7) {
     return res.status(400).json({ success: false, message: "Valid phoneNumber is required" });
   }
   const normalizedPhone = String(phoneNumber).trim();
-  const cleanName = fullName && String(fullName).trim() ? String(fullName).trim() : null;
+  const rawName = fullName || displayName;
+  const fallbackName = `User ${normalizedPhone.slice(-4)}`;
+  const cleanName = rawName && String(rawName).trim() ? String(rawName).trim() : fallbackName;
   const cleanEmail = email && String(email).trim() ? String(email).trim().toLowerCase() : null;
   const cleanCity = city && String(city).trim() ? String(city).trim() : "Addis Ababa";
 
@@ -237,17 +261,21 @@ app.post("/auth/phone", rateLimit(20, 60000), async (req, res) => {
     if (existing.rows.length > 0) {
       userRes = await client.query(
         `UPDATE users
-         SET phone_number = COALESCE($1, phone_number), full_name = COALESCE($2, full_name),
-             email = COALESCE($3, email), city = COALESCE($4, city), updated_at = NOW()
-         WHERE id = $5
-         RETURNING id, google_id, full_name, phone_number, email, city, profile_image, auth_provider`,
-        [normalizedPhone, cleanName, cleanEmail, cleanCity, existing.rows[0].id]
+         SET phone_number = COALESCE($1, phone_number),
+             full_name = COALESCE($2, full_name),
+             display_name = COALESCE($2, display_name, $5),
+             email = COALESCE($3, email),
+             city = COALESCE($4, city),
+             updated_at = NOW()
+         WHERE id = $6
+         RETURNING id, google_id, full_name, display_name, phone_number, email, city, profile_image, auth_provider`,
+        [normalizedPhone, rawName ? cleanName : null, cleanEmail, cleanCity, fallbackName, existing.rows[0].id]
       );
     } else {
       userRes = await client.query(
-        `INSERT INTO users (phone_number, full_name, email, city, auth_provider)
-         VALUES ($1, $2, $3, $4, 'phone')
-         RETURNING id, google_id, full_name, phone_number, email, city, profile_image, auth_provider`,
+        `INSERT INTO users (phone_number, full_name, display_name, email, city, auth_provider)
+         VALUES ($1, $2, $2, $3, $4, 'phone')
+         RETURNING id, google_id, full_name, display_name, phone_number, email, city, profile_image, auth_provider`,
         [normalizedPhone, cleanName, cleanEmail, cleanCity]
       );
     }
@@ -267,7 +295,7 @@ app.post("/auth/phone", rateLimit(20, 60000), async (req, res) => {
 app.get("/users/me", requireAuth, async (req, res) => {
   try {
     const r = await pool.query(
-      `SELECT id, google_id, full_name, phone_number, email, city, profile_image, auth_provider, created_at FROM users WHERE id = $1`,
+      `SELECT id, google_id, full_name, display_name, phone_number, email, city, profile_image, auth_provider, created_at FROM users WHERE id = $1`,
       [req.userId]
     );
     if (r.rows.length === 0) return res.status(404).json({ success: false, message: "User not found" });
@@ -306,7 +334,7 @@ app.get("/ads", async (req, res) => {
   try {
     const r = await pool.query(
       `SELECT a.id, a.user_id, a.category_id, c.name AS category_name, a.title, a.description, a.price, a.currency, a.location,
-              a.attributes, a.is_sponsored, a.created_at, u.full_name AS seller_name, u.phone_number AS seller_phone,
+              a.attributes, a.is_sponsored, a.created_at, COALESCE(u.full_name, u.display_name) AS seller_name, u.phone_number AS seller_phone,
               COALESCE((SELECT json_agg(ai.image_url ORDER BY ai.display_order ASC) FROM advertisement_images ai WHERE ai.advertisement_id = a.id), '[]'::json) AS images
        FROM advertisements a
        LEFT JOIN categories c ON c.id = a.category_id
@@ -412,8 +440,8 @@ app.post("/conversations", requireAuth, rateLimit(30, 60000), async (req, res) =
 app.get("/conversations", requireAuth, async (req, res) => {
   try {
     const r = await pool.query(
-      `SELECT c.id, c.advertisement_id, a.title AS advertisement_title, c.buyer_id, buyer.full_name AS buyer_name,
-              c.seller_id, seller.full_name AS seller_name, c.updated_at,
+      `SELECT c.id, c.advertisement_id, a.title AS advertisement_title, c.buyer_id, COALESCE(buyer.full_name, buyer.display_name) AS buyer_name,
+              c.seller_id, COALESCE(seller.full_name, seller.display_name) AS seller_name, c.updated_at,
               (SELECT body FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS last_message
        FROM conversations c
        JOIN advertisements a ON a.id = c.advertisement_id
@@ -600,11 +628,10 @@ app.post("/ads/:id/sponsor", requireAuth, async (req, res) => {
 async function startServer() {
   try {
     await initializeDatabase();
-    app.listen(PORT, "0.0.0.0", () => console.log(`LIYU GEBEYA API running on port ${PORT}`));
   } catch (error) {
-    console.error("Startup failed:", error.message);
-    process.exit(1);
+    console.error("Database initialization warning:", error.message);
   }
+  app.listen(PORT, "0.0.0.0", () => console.log(`LIYU GEBEYA API running on port ${PORT}`));
 }
 
 startServer();
