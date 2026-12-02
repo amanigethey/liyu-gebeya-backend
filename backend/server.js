@@ -160,7 +160,7 @@ async function initializeDatabase() {
 }
 
 app.get("/", (req, res) => res.json({ success: true, message: "Welcome to LIYU GEBEYA API" }));
-app.get("/health", (req, res) => res.json({ success: true, status: "Backend is running", version: "v4-google-fix" }));
+app.get("/health", (req, res) => res.json({ success: true, status: "Backend is running", version: "v5-ads-crud" }));
 
 app.get("/db-health", async (req, res) => {
   try {
@@ -326,6 +326,45 @@ app.get("/users/me", requireAuth, async (req, res) => {
   }
 });
 
+// Update user profile name / city (supports PATCH /users/me, PATCH /users/:id, PUT /users/:id)
+async function handleUpdateUserProfile(req, res) {
+  const targetId = req.params.id ? String(req.params.id) : String(req.userId);
+  if (targetId !== "me" && targetId !== String(req.userId)) {
+    return res.status(403).json({ success: false, message: "Access denied" });
+  }
+
+  const body = req.body || {};
+  const rawName = body.fullName || body.full_name || body.displayName || body.display_name || body.name;
+  const cleanName = rawName && String(rawName).trim() ? String(rawName).trim().slice(0, 150) : null;
+  const cleanCity = body.city && String(body.city).trim() ? String(body.city).trim().slice(0, 100) : null;
+
+  if (!cleanName && !cleanCity) {
+    return res.status(400).json({ success: false, message: "No profile fields provided" });
+  }
+
+  try {
+    const r = await pool.query(
+      `UPDATE users
+       SET full_name = COALESCE($1, full_name),
+           display_name = COALESCE($1, display_name),
+           city = COALESCE($2, city),
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING id, google_id, full_name, display_name, phone_number, email, city, profile_image, auth_provider`,
+      [cleanName, cleanCity, req.userId]
+    );
+    if (r.rows.length === 0) return res.status(404).json({ success: false, message: "User not found" });
+    res.json({ success: true, user: r.rows[0] });
+  } catch (e) {
+    console.error("Update user profile error:", e.message);
+    res.status(500).json({ success: false, message: "Could not update profile" });
+  }
+}
+
+app.patch("/users/me", requireAuth, handleUpdateUserProfile);
+app.patch("/users/:id", requireAuth, handleUpdateUserProfile);
+app.put("/users/:id", requireAuth, handleUpdateUserProfile);
+
 app.get("/categories", async (req, res) => {
   try {
     const r = await pool.query(`SELECT id, name, icon, display_order FROM categories WHERE is_visible = TRUE ORDER BY display_order ASC, id ASC`);
@@ -371,6 +410,47 @@ app.get("/ads", async (req, res) => {
   }
 });
 
+// Get current user's posted advertisements (GET /ads/my or GET /users/:id/ads)
+app.get(["/ads/my", "/advertisements/my"], requireAuth, async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT a.id, a.user_id, a.category_id, c.name AS category_name, a.title, a.description, a.price, a.currency, a.location,
+              a.attributes, a.is_sponsored, a.created_at, COALESCE(u.full_name, u.display_name) AS seller_name, u.phone_number AS seller_phone,
+              COALESCE((SELECT json_agg(ai.image_url ORDER BY ai.display_order ASC) FROM advertisement_images ai WHERE ai.advertisement_id = a.id), '[]'::json) AS images
+       FROM advertisements a
+       LEFT JOIN categories c ON c.id = a.category_id
+       LEFT JOIN users u ON u.id = a.user_id
+       WHERE a.user_id = $1 AND a.status = 'active'
+       ORDER BY a.created_at DESC`,
+      [req.userId]
+    );
+    res.json({ success: true, advertisements: r.rows });
+  } catch (e) {
+    res.status(500).json({ success: false, message: "Could not load user advertisements" });
+  }
+});
+
+app.get("/users/:id/ads", async (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId)) return res.status(400).json({ success: false, message: "Invalid user ID" });
+  try {
+    const r = await pool.query(
+      `SELECT a.id, a.user_id, a.category_id, c.name AS category_name, a.title, a.description, a.price, a.currency, a.location,
+              a.attributes, a.is_sponsored, a.created_at, COALESCE(u.full_name, u.display_name) AS seller_name, u.phone_number AS seller_phone,
+              COALESCE((SELECT json_agg(ai.image_url ORDER BY ai.display_order ASC) FROM advertisement_images ai WHERE ai.advertisement_id = a.id), '[]'::json) AS images
+       FROM advertisements a
+       LEFT JOIN categories c ON c.id = a.category_id
+       LEFT JOIN users u ON u.id = a.user_id
+       WHERE a.user_id = $1 AND a.status = 'active'
+       ORDER BY a.created_at DESC`,
+      [userId]
+    );
+    res.json({ success: true, advertisements: r.rows });
+  } catch (e) {
+    res.status(500).json({ success: false, message: "Could not load user advertisements" });
+  }
+});
+
 app.post("/ads", requireAuth, rateLimit(15, 60000), async (req, res) => {
   const { categoryId, title, description, price, currency = "ETB", location, attributes = {}, images = [] } = req.body || {};
   if (!title || String(title).trim().length < 2) {
@@ -407,6 +487,89 @@ app.post("/ads", requireAuth, rateLimit(15, 60000), async (req, res) => {
     client.release();
   }
 });
+
+// DELETE user's own advertisement (DELETE /ads/:id or /advertisements/:id)
+app.delete(["/ads/:id", "/advertisements/:id"], requireAuth, async (req, res) => {
+  const adId = Number(req.params.id);
+  if (!Number.isInteger(adId)) return res.status(400).json({ success: false, message: "Invalid advertisement ID" });
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const adRes = await client.query(`SELECT id, user_id FROM advertisements WHERE id = $1 FOR UPDATE`, [adId]);
+    if (adRes.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ success: false, message: "Advertisement not found" });
+    }
+    if (String(adRes.rows[0].user_id) !== String(req.userId)) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ success: false, message: "You can only delete your own advertisement" });
+    }
+
+    await client.query(`DELETE FROM advertisement_images WHERE advertisement_id = $1`, [adId]);
+    await client.query(`DELETE FROM saved_advertisements WHERE advertisement_id = $1`, [adId]);
+    await client.query(`DELETE FROM reports WHERE advertisement_id = $1`, [adId]);
+    await client.query(`DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE advertisement_id = $1)`, [adId]);
+    await client.query(`DELETE FROM conversations WHERE advertisement_id = $1`, [adId]);
+    await client.query(`DELETE FROM advertisements WHERE id = $1`, [adId]);
+
+    await client.query("COMMIT");
+    res.json({ success: true, deletedId: adId });
+  } catch (e) {
+    await client.query("ROLLBACK");
+    console.error("Delete advertisement error:", e.message);
+    res.status(500).json({ success: false, message: "Could not delete advertisement" });
+  } finally {
+    client.release();
+  }
+});
+
+// REPOST user's own advertisement (POST /ads/:id/repost, PATCH /ads/:id, or PUT /ads/:id)
+async function handleRepostAdvertisement(req, res) {
+  const adId = Number(req.params.id);
+  if (!Number.isInteger(adId)) return res.status(400).json({ success: false, message: "Invalid advertisement ID" });
+
+  try {
+    const adRes = await pool.query(`SELECT id, user_id FROM advertisements WHERE id = $1`, [adId]);
+    if (adRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Advertisement not found" });
+    }
+    if (String(adRes.rows[0].user_id) !== String(req.userId)) {
+      return res.status(403).json({ success: false, message: "You can only repost your own advertisement" });
+    }
+
+    const updated = await pool.query(
+      `UPDATE advertisements
+       SET status = 'active',
+           created_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [adId]
+    );
+
+    const imgs = await pool.query(
+      `SELECT COALESCE(json_agg(image_url ORDER BY display_order ASC), '[]'::json) AS images
+       FROM advertisement_images WHERE advertisement_id = $1`,
+      [adId]
+    );
+
+    res.json({
+      success: true,
+      advertisement: {
+        ...updated.rows[0],
+        images: imgs.rows[0]?.images || []
+      }
+    });
+  } catch (e) {
+    console.error("Repost advertisement error:", e.message);
+    res.status(500).json({ success: false, message: "Could not repost advertisement" });
+  }
+}
+
+app.post(["/ads/:id/repost", "/advertisements/:id/repost"], requireAuth, handleRepostAdvertisement);
+app.patch(["/ads/:id", "/advertisements/:id"], requireAuth, handleRepostAdvertisement);
+app.put(["/ads/:id", "/advertisements/:id"], requireAuth, handleRepostAdvertisement);
 
 app.post("/ads/:id/save", requireAuth, async (req, res) => {
   const adId = Number(req.params.id);
