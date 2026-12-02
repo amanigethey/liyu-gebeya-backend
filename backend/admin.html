@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Liyu Market — Admin Board</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0f172a; color: #f8fafc; }
+    header { background: #1e293b; padding: 16px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; }
+    header h1 { margin: 0; font-size: 1.25rem; color: #38bdf8; }
+    .container { max-width: 1150px; margin: 24px auto; padding: 0 16px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; margin-bottom: 20px; overflow-x: auto; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .stat-box { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; }
+    .stat-box span { color: #94a3b8; font-size: 0.85rem; }
+    .stat-box h2 { margin: 6px 0 0; font-size: 1.75rem; color: #38bdf8; }
+    input { padding: 10px 14px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; width: 100%; max-width: 300px; }
+    button { padding: 9px 14px; border-radius: 8px; border: none; background: #0284c7; color: #fff; font-weight: 600; cursor: pointer; }
+    button:hover { background: #0369a1; }
+    button.del { background: #dc2626; padding: 6px 10px; font-size: 0.8rem; }
+    button.etb { background: #059669; padding: 6px 10px; font-size: 0.8rem; margin-right: 6px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 10px; border-bottom: 1px solid #334155; }
+    th { color: #94a3b8; font-weight: 600; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+    .tab { background: #334155; }
+    .tab.active { background: #0284c7; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Liyu Market Admin Board</h1>
+    <button id="logoutBtn" class="hidden" onclick="logout()">Lock Board</button>
+  </header>
+
+  <div class="container">
+    <div id="authCard" class="card" style="max-width:420px;margin:60px auto;text-align:center;">
+      <h3>Enter AletCloud ADMIN_SECRET</h3>
+      <input id="secretInput" type="password" placeholder="Admin Secret Key" style="max-width:100%;margin-bottom:12px;" />
+      <button style="width:100%;" onclick="unlock()">Open Admin Board</button>
+    </div>
+
+    <div id="board" class="hidden">
+      <div class="stats">
+        <div class="stat-box"><span>Users</span><h2 id="statUsers">0</h2></div>
+        <div class="stat-box"><span>Active Ads</span><h2 id="statAds">0</h2></div>
+        <div class="stat-box"><span>Messages</span><h2 id="statMsgs">0</h2></div>
+        <div class="stat-box"><span>Reports</span><h2 id="statReports">0</h2></div>
+      </div>
+
+      <div class="tabs">
+        <button id="tabAds" class="tab active" onclick="switchTab('ads')">Posted Ads</button>
+        <button id="tabUsers" class="tab" onclick="switchTab('users')">Users</button>
+        <button id="tabReports" class="tab" onclick="switchTab('reports')">Reports</button>
+        <button onclick="loadBoard()" style="margin-left:auto;background:#334155;">Refresh</button>
+      </div>
+
+      <div id="adsPanel" class="card">
+        <input placeholder="Search ads..." onkeyup="filterTable('adsTable', this.value)" />
+        <table id="adsTable">
+          <thead><tr><th>ID</th><th>Title</th><th>Price</th><th>Seller</th><th>Posted</th><th>Action</th></tr></thead>
+          <tbody id="adsBody"></tbody>
+        </table>
+      </div>
+
+      <div id="usersPanel" class="card hidden">
+        <input placeholder="Search users..." onkeyup="filterTable('usersTable', this.value)" />
+        <table id="usersTable">
+          <thead><tr><th>ID</th><th>Name</th><th>Email / Phone</th><th>Wallet</th><th>Joined</th><th>Action</th></tr></thead>
+          <tbody id="usersBody"></tbody>
+        </table>
+      </div>
+
+      <div id="reportsPanel" class="card hidden">
+        <table id="reportsTable">
+          <thead><tr><th>ID</th><th>Ad</th><th>Reason</th><th>Reporter</th><th>Action</th></tr></thead>
+          <tbody id="reportsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let adminKey = sessionStorage.getItem("liyu_admin_key") || "";
+    if (adminKey) loadBoard();
+
+    function unlock() {
+      adminKey = document.getElementById("secretInput").value.trim();
+      if (adminKey) loadBoard();
+    }
+
+    function logout() {
+      sessionStorage.removeItem("liyu_admin_key");
+      location.reload();
+    }
+
+    async function loadBoard() {
+      const res = await fetch("/api/admin/board", { headers: { "x-admin-key": adminKey } });
+      if (!res.ok) {
+        sessionStorage.removeItem("liyu_admin_key");
+        return alert("Wrong ADMIN_SECRET key (check AletCloud Environment Variables).");
+      }
+      sessionStorage.setItem("liyu_admin_key", adminKey);
+      const data = await res.json();
+
+      document.getElementById("authCard").classList.add("hidden");
+      document.getElementById("board").classList.remove("hidden");
+      document.getElementById("logoutBtn").classList.remove("hidden");
+
+      document.getElementById("statUsers").textContent = data.stats.users;
+      document.getElementById("statAds").textContent = data.stats.ads;
+      document.getElementById("statMsgs").textContent = data.stats.messages;
+      document.getElementById("statReports").textContent = data.stats.reports;
+
+      document.getElementById("adsBody").innerHTML = data.ads.map(a => `
+        <tr>
+          <td>#${a.id}</td>
+          <td>${a.title || "Untitled"}</td>
+          <td>${a.price ?? 0} ${a.currency || "ETB"}</td>
+          <td>${a.seller_name}</td>
+          <td>${a.created_at ? new Date(a.created_at).toLocaleDateString() : "-"}</td>
+          <td><button class="del" onclick="deleteAd(${a.id})">Delete</button></td>
+        </tr>
+      `).join("");
+
+      document.getElementById("usersBody").innerHTML = data.users.map(u => `
+        <tr>
+          <td>#${u.id}</td>
+          <td>${u.name}</td>
+          <td>${u.email || u.phone_number || "-"}</td>
+          <td>${Number(u.balance_etb || 0).toFixed(2)} ETB</td>
+          <td>${u.created_at ? new Date(u.created_at).toLocaleDateString() : "-"}</td>
+          <td>
+            <button class="etb" onclick="adjustWallet(${u.id})">+/- ETB</button>
+            <button class="del" onclick="deleteUser(${u.id})">Ban</button>
+          </td>
+        </tr>
+      `).join("");
+
+      document.getElementById("reportsBody").innerHTML = data.reports.map(r => `
+        <tr>
+          <td>#${r.id}</td>
+          <td>#${r.advertisement_id} — ${r.ad_title || "Deleted"}</td>
+          <td>${r.reason} ${r.details ? "(" + r.details + ")" : ""}</td>
+          <td>${r.reporter_name}</td>
+          <td><button class="del" onclick="deleteAd(${r.advertisement_id})">Delete Ad</button></td>
+        </tr>
+      `).join("");
+    }
+
+    async function deleteAd(id) {
+      if (!confirm("Delete Ad #" + id + "?")) return;
+      await fetch("/api/admin/ads/" + id, { method: "DELETE", headers: { "x-admin-key": adminKey } });
+      loadBoard();
+    }
+
+    async function deleteUser(id) {
+      if (!confirm("Ban User #" + id + " and delete all their ads?")) return;
+      await fetch("/api/admin/users/" + id, { method: "DELETE", headers: { "x-admin-key": adminKey } });
+      loadBoard();
+    }
+
+    async function adjustWallet(id) {
+      const val = prompt("Enter ETB amount (+500 or -100):");
+      if (!val || isNaN(Number(val)) || Number(val) === 0) return;
+      await fetch("/api/admin/users/" + id + "/wallet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-admin-key": adminKey },
+        body: JSON.stringify({ amount: Number(val) })
+      });
+      loadBoard();
+    }
+
+    function switchTab(tab) {
+      ["ads", "users", "reports"].forEach(t => {
+        document.getElementById(t + "Panel").classList.toggle("hidden", t !== tab);
+        document.getElementById("tab" + t.charAt(0).toUpperCase() + t.slice(1)).classList.toggle("active", t === tab);
+      });
+    }
+
+    function filterTable(tableId, query) {
+      const q = query.toLowerCase();
+      document.querySelectorAll("#" + tableId + " tbody tr").forEach(row => {
+        row.style.display = row.textContent.toLowerCase().includes(q) ? "" : "none";
+      });
+    }
+  </script>
+</body>
+</html>
