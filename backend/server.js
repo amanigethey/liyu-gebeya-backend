@@ -27,6 +27,19 @@ const pool = new Pool({
   ssl: process.env.DATABASE_SSL === 'false' ? false : (process.env.DATABASE_URL ? { rejectUnauthorized: false } : false)
 });
 
+// Helper: normalize Ethiopian & international phone numbers
+function normalizePhone(raw) {
+  if (!raw) return null;
+  let cleaned = String(raw).trim().replace(/[\s\-()]/g, '');
+  if (!cleaned) return null;
+  if (cleaned.startsWith('09') || cleaned.startsWith('07')) {
+    cleaned = '+251' + cleaned.slice(1);
+  } else if (/^[97]\d{8}$/.test(cleaned)) {
+    cleaned = '+251' + cleaned;
+  }
+  return cleaned;
+}
+
 // Initialize PostgreSQL Tables & Constraints
 async function initDb() {
   await pool.query(`
@@ -35,10 +48,16 @@ async function initDb() {
       name VARCHAR(120) NOT NULL,
       phone VARCHAR(30) UNIQUE,
       email VARCHAR(160) UNIQUE,
-      password_hash TEXT NOT NULL,
+      city VARCHAR(120),
+      google_id VARCHAR(160) UNIQUE,
+      password_hash TEXT,
       role VARCHAR(30) DEFAULT 'user',
       created_at TIMESTAMP DEFAULT NOW()
     );
+
+    ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(120);
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(160);
 
     CREATE TABLE IF NOT EXISTS categories (
       id SERIAL PRIMARY KEY,
@@ -114,6 +133,26 @@ function authenticateToken(req, res, next) {
   }
 }
 
+function buildAuthPayload(userRow) {
+  const user = {
+    id: userRow.id,
+    name: userRow.name,
+    phone: userRow.phone,
+    email: userRow.email,
+    city: userRow.city || null,
+    role: userRow.role || 'user',
+    created_at: userRow.created_at
+  };
+  const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
+  return {
+    success: true,
+    token,
+    accessToken: token,
+    user,
+    isNewUser: false
+  };
+}
+
 // Health Check
 app.get(['/', '/health', '/api/health'], (_req, res) => {
   res.json({ success: true, service: 'Liyu Gebeya API', status: 'ok' });
@@ -121,28 +160,179 @@ app.get(['/', '/health', '/api/health'], (_req, res) => {
 
 // ==================== AUTH ROUTES ====================
 
-app.post(['/auth/register', '/api/auth/register', '/register', '/api/register'], async (req, res) => {
+// 1. Phone-only Login & Registration (No OTP & No password)
+app.post([
+  '/auth/phone', '/api/auth/phone',
+  '/auth/phone-login', '/api/auth/phone-login',
+  '/auth/login-phone', '/api/auth/login-phone'
+], async (req, res) => {
   try {
-    const name = String(req.body?.name || '').trim();
-    const phone = req.body?.phone ? String(req.body.phone).trim() : null;
-    const email = req.body?.email ? String(req.body.email).trim().toLowerCase() : null;
-    const password = String(req.body?.password || '');
+    const phone = normalizePhone(req.body?.phone || req.body?.phoneNumber || req.body?.phone_number || req.body?.identifier);
+    const name = String(req.body?.name || req.body?.fullName || req.body?.full_name || '').trim();
+    const city = req.body?.city || req.body?.region || req.body?.location
+      ? String(req.body.city || req.body.region || req.body.location).trim()
+      : null;
 
-    if (!name || (!phone && !email) || password.length < 4) {
-      return res.status(400).json({ success: false, error: 'Name, phone/email, and password are required' });
+    if (!phone) {
+      return res.status(400).json({ success: false, error: 'Phone number is required' });
     }
 
-    const passwordHash = await bcrypt.hash(password, 10);
-    const result = await pool.query(
-      `INSERT INTO users (name, phone, email, password_hash)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, name, phone, email, role, created_at`,
-      [name, phone, email, passwordHash]
+    const existing = await pool.query(
+      'SELECT * FROM users WHERE phone = $1 LIMIT 1',
+      [phone]
     );
 
-    const user = result.rows[0];
-    const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
-    res.status(201).json({ success: true, token, user });
+    if (existing.rows.length > 0) {
+      let userRow = existing.rows[0];
+      if (name || city) {
+        const updated = await pool.query(
+          `UPDATE users
+           SET name = COALESCE(NULLIF($1, ''), name),
+               city = COALESCE($2, city)
+           WHERE id = $3
+           RETURNING *`,
+          [name, city, userRow.id]
+        );
+        userRow = updated.rows[0];
+      }
+      return res.json(buildAuthPayload(userRow));
+    }
+
+    // If no name was passed yet, tell the app this is a new user so it opens "Create Account"
+    if (!name) {
+      return res.status(404).json({
+        success: false,
+        needsRegistration: true,
+        isNewUser: true,
+        error: 'Account not found. Please complete registration.'
+      });
+    }
+
+    const inserted = await pool.query(
+      `INSERT INTO users (name, phone, city)
+       VALUES ($1, $2, $3)
+       RETURNING *`,
+      [name, phone, city]
+    );
+
+    const payload = buildAuthPayload(inserted.rows[0]);
+    payload.isNewUser = true;
+    return res.status(201).json(payload);
+  } catch (err) {
+    console.error('Phone auth error:', err);
+    res.status(500).json({ success: false, error: 'Phone authentication failed' });
+  }
+});
+
+// 2. Google Sign-In
+app.post([
+  '/auth/google', '/api/auth/google',
+  '/auth/google-login', '/api/auth/google-login'
+], async (req, res) => {
+  try {
+    let email = req.body?.email ? String(req.body.email).trim().toLowerCase() : null;
+    let name = String(req.body?.name || req.body?.fullName || req.body?.displayName || '').trim();
+    let googleId = req.body?.googleId || req.body?.google_id || req.body?.uid || req.body?.sub || null;
+    const idToken = req.body?.idToken || req.body?.id_token || req.body?.token || null;
+
+    // Decode JWT payload if Android sends an ID token without explicit email/name fields
+    if (idToken && (!email || !googleId)) {
+      try {
+        const parts = String(idToken).split('.');
+        if (parts.length === 3) {
+          const decoded = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+          if (!email && decoded.email) email = String(decoded.email).trim().toLowerCase();
+          if (!name && decoded.name) name = String(decoded.name).trim();
+          if (!googleId && (decoded.sub || decoded.user_id)) googleId = String(decoded.sub || decoded.user_id);
+        }
+      } catch (_decodeErr) {
+        // Ignore decode errors and rely on provided body fields
+      }
+    }
+
+    if (!email && !googleId) {
+      return res.status(400).json({ success: false, error: 'Google account email or ID token is required' });
+    }
+
+    const existing = await pool.query(
+      'SELECT * FROM users WHERE (google_id IS NOT NULL AND google_id = $1) OR (email IS NOT NULL AND LOWER(email) = LOWER($2)) LIMIT 1',
+      [googleId, email]
+    );
+
+    if (existing.rows.length > 0) {
+      let userRow = existing.rows[0];
+      if (googleId && !userRow.google_id) {
+        const updated = await pool.query(
+          'UPDATE users SET google_id = $1 WHERE id = $2 RETURNING *',
+          [googleId, userRow.id]
+        );
+        userRow = updated.rows[0];
+      }
+      return res.json(buildAuthPayload(userRow));
+    }
+
+    const displayName = name || (email ? email.split('@')[0] : 'Liyu User');
+    const inserted = await pool.query(
+      `INSERT INTO users (name, email, google_id)
+       VALUES ($1, $2, $3)
+       RETURNING *`,
+      [displayName, email, googleId]
+    );
+
+    const payload = buildAuthPayload(inserted.rows[0]);
+    payload.isNewUser = true;
+    return res.status(201).json(payload);
+  } catch (err) {
+    console.error('Google auth error:', err);
+    res.status(500).json({ success: false, error: 'Google sign-in failed' });
+  }
+});
+
+// 3. Register (supports both passwordless Phone/Google registration AND password registration)
+app.post(['/auth/register', '/api/auth/register', '/register', '/api/register'], async (req, res) => {
+  try {
+    const name = String(req.body?.name || req.body?.fullName || req.body?.full_name || '').trim();
+    const phone = normalizePhone(req.body?.phone || req.body?.phoneNumber || req.body?.phone_number);
+    const email = req.body?.email ? String(req.body.email).trim().toLowerCase() : null;
+    const city = req.body?.city || req.body?.region || req.body?.location
+      ? String(req.body.city || req.body.region || req.body.location).trim()
+      : null;
+    const password = req.body?.password ? String(req.body.password) : '';
+
+    if (!name || (!phone && !email)) {
+      return res.status(400).json({ success: false, error: 'Full name and phone number or email are required' });
+    }
+
+    const passwordHash = password ? await bcrypt.hash(password, 10) : null;
+
+    // If phone already exists without a complete profile, update it cleanly
+    if (phone) {
+      const existingPhone = await pool.query('SELECT * FROM users WHERE phone = $1 LIMIT 1', [phone]);
+      if (existingPhone.rows.length > 0) {
+        const updated = await pool.query(
+          `UPDATE users
+           SET name = $1,
+               city = COALESCE($2, city),
+               email = COALESCE($3, email),
+               password_hash = COALESCE($4, password_hash)
+           WHERE id = $5
+           RETURNING *`,
+          [name, city, email, passwordHash, existingPhone.rows[0].id]
+        );
+        return res.status(200).json(buildAuthPayload(updated.rows[0]));
+      }
+    }
+
+    const result = await pool.query(
+      `INSERT INTO users (name, phone, email, city, password_hash)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING *`,
+      [name, phone, email, city, passwordHash]
+    );
+
+    const payload = buildAuthPayload(result.rows[0]);
+    payload.isNewUser = true;
+    res.status(201).json(payload);
   } catch (err) {
     if (err.code === '23505') {
       return res.status(409).json({ success: false, error: 'Phone or email already registered' });
@@ -152,38 +342,44 @@ app.post(['/auth/register', '/api/auth/register', '/register', '/api/register'],
   }
 });
 
+// 4. Login (supports phone-only login when no password is sent, plus password login)
 app.post(['/auth/login', '/api/auth/login', '/login', '/api/login'], async (req, res) => {
   try {
-    const identifier = String(req.body?.identifier || req.body?.phone || req.body?.email || '').trim();
-    const password = String(req.body?.password || '');
+    const rawIdentifier = String(
+      req.body?.identifier || req.body?.phone || req.body?.phoneNumber || req.body?.email || ''
+    ).trim();
+    const password = req.body?.password ? String(req.body.password) : '';
 
-    if (!identifier || !password) {
-      return res.status(400).json({ success: false, error: 'Phone/email and password are required' });
+    if (!rawIdentifier) {
+      return res.status(400).json({ success: false, error: 'Phone number or email is required' });
     }
 
+    const normalizedPhone = normalizePhone(rawIdentifier);
     const result = await pool.query(
-      'SELECT * FROM users WHERE phone = $1 OR LOWER(email) = LOWER($1) LIMIT 1',
-      [identifier]
+      'SELECT * FROM users WHERE phone = $1 OR phone = $2 OR LOWER(email) = LOWER($1) LIMIT 1',
+      [rawIdentifier, normalizedPhone]
     );
+
     if (result.rows.length === 0) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials' });
+      return res.status(404).json({
+        success: false,
+        needsRegistration: true,
+        isNewUser: true,
+        error: 'Account not found'
+      });
     }
 
     const userRow = result.rows[0];
-    const valid = await bcrypt.compare(password, userRow.password_hash);
-    if (!valid) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials' });
+
+    // If a password was supplied and user has a password_hash, verify it
+    if (password && userRow.password_hash) {
+      const valid = await bcrypt.compare(password, userRow.password_hash);
+      if (!valid) {
+        return res.status(401).json({ success: false, error: 'Invalid credentials' });
+      }
     }
 
-    const user = {
-      id: userRow.id,
-      name: userRow.name,
-      phone: userRow.phone,
-      email: userRow.email,
-      role: userRow.role
-    };
-    const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
-    res.json({ success: true, token, user });
+    res.json(buildAuthPayload(userRow));
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ success: false, error: 'Login failed' });
@@ -193,7 +389,7 @@ app.post(['/auth/login', '/api/auth/login', '/login', '/api/login'], async (req,
 app.get(['/auth/me', '/api/auth/me', '/users/me', '/api/users/me'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
-      'SELECT id, name, phone, email, role, created_at FROM users WHERE id = $1',
+      'SELECT id, name, phone, email, city, role, created_at FROM users WHERE id = $1',
       [req.user.id]
     );
     if (result.rows.length === 0) {
@@ -208,17 +404,18 @@ app.get(['/auth/me', '/api/auth/me', '/users/me', '/api/users/me'], authenticate
 
 app.put(['/auth/profile', '/api/auth/profile', '/users/me', '/api/users/me'], authenticateToken, async (req, res) => {
   try {
-    const name = String(req.body?.name || '').trim();
-    const phone = req.body?.phone ? String(req.body.phone).trim() : null;
+    const name = String(req.body?.name || req.body?.fullName || '').trim();
+    const phone = normalizePhone(req.body?.phone || req.body?.phoneNumber);
+    const city = req.body?.city ? String(req.body.city).trim() : null;
     if (!name) {
       return res.status(400).json({ success: false, error: 'Name is required' });
     }
     const result = await pool.query(
       `UPDATE users
-       SET name = $1, phone = COALESCE($2, phone)
-       WHERE id = $3
-       RETURNING id, name, phone, email, role`,
-      [name, phone, req.user.id]
+       SET name = $1, phone = COALESCE($2, phone), city = COALESCE($3, city)
+       WHERE id = $4
+       RETURNING id, name, phone, email, city, role`,
+      [name, phone, city, req.user.id]
     );
     res.json({ success: true, user: result.rows[0] });
   } catch (err) {
@@ -633,8 +830,9 @@ app.post(['/messages', '/api/messages'], authenticateToken, async (req, res) => 
 });
 
 // 404 Fallback
-app.use((_req, res) => {
-  res.status(404).json({ success: false, error: 'Endpoint not found' });
+app.use((req, res) => {
+  console.warn(`404 Not Found: ${req.method} ${req.originalUrl}`);
+  res.status(404).json({ success: false, error: `Endpoint not found: ${req.method} ${req.originalUrl}` });
 });
 
 initDb()
