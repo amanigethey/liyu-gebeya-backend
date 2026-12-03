@@ -1,8 +1,6 @@
 const express = require('express');
-const cors = require('cors');
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
 const { Pool } = require('pg');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 
@@ -16,7 +14,17 @@ if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-app.use(cors());
+// Built-in CORS middleware (no external cors package needed)
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(200);
+  }
+  next();
+});
+
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 app.use('/uploads', express.static(uploadDir));
@@ -26,6 +34,48 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_SSL === 'false' ? false : (process.env.DATABASE_URL ? { rejectUnauthorized: false } : false)
 });
+
+// Built-in Password Hashing (zero external dependencies)
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, storedHash) {
+  if (!password || !storedHash || !String(storedHash).includes(':')) return false;
+  const [salt, key] = String(storedHash).split(':');
+  const derivedKey = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return key === derivedKey;
+}
+
+// Built-in JWT Sign & Verify (zero external dependencies)
+function signToken(payloadObj) {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
+  const payload = Buffer.from(JSON.stringify({ ...payloadObj, exp })).toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(`${header}.${payload}`)
+    .digest('base64url');
+  return `${header}.${payload}.${signature}`;
+}
+
+function verifyToken(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) throw new Error('Malformed token');
+  const [header, payload, signature] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(`${header}.${payload}`)
+    .digest('base64url');
+  if (signature !== expectedSig) throw new Error('Invalid signature');
+  const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  if (decoded.exp && decoded.exp < Math.floor(Date.now() / 1000)) {
+    throw new Error('Token expired');
+  }
+  return decoded;
+}
 
 // Helper: normalize Ethiopian & international phone numbers
 function normalizePhone(raw) {
@@ -54,12 +104,14 @@ async function initDb() {
       role VARCHAR(30) DEFAULT 'user',
       created_at TIMESTAMP DEFAULT NOW()
     );
+  `);
 
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(120);
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(160);
-    ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(120);`);
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(160);`);
+  await pool.query(`ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;`);
 
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS categories (
       id SERIAL PRIMARY KEY,
       name VARCHAR(100) UNIQUE NOT NULL
@@ -127,7 +179,7 @@ function authenticateToken(req, res, next) {
     return res.status(401).json({ success: false, error: 'Authentication required' });
   }
   try {
-    req.user = jwt.verify(token, JWT_SECRET);
+    req.user = verifyToken(token);
     next();
   } catch (_err) {
     return res.status(401).json({ success: false, error: 'Invalid or expired token' });
@@ -144,7 +196,7 @@ function buildAuthPayload(userRow) {
     role: userRow.role || 'user',
     created_at: userRow.created_at
   };
-  const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
+  const token = signToken({ id: user.id, role: user.role });
   return {
     success: true,
     token,
@@ -199,7 +251,6 @@ app.post([
       return res.json(buildAuthPayload(userRow));
     }
 
-    // If no name was passed yet, tell the app this is a new user so it opens "Create Account"
     if (!name) {
       return res.status(404).json({
         success: false,
@@ -236,7 +287,6 @@ app.post([
     let googleId = req.body?.googleId || req.body?.google_id || req.body?.uid || req.body?.sub || null;
     const idToken = req.body?.idToken || req.body?.id_token || req.body?.token || null;
 
-    // Decode JWT payload if Android sends an ID token without explicit email/name fields
     if (idToken && (!email || !googleId)) {
       try {
         const parts = String(idToken).split('.');
@@ -247,7 +297,7 @@ app.post([
           if (!googleId && (decoded.sub || decoded.user_id)) googleId = String(decoded.sub || decoded.user_id);
         }
       } catch (_decodeErr) {
-        // Ignore decode errors and rely on provided body fields
+        // Ignore decode errors
       }
     }
 
@@ -289,7 +339,7 @@ app.post([
   }
 });
 
-// 3. Register (supports both passwordless Phone/Google registration AND password registration)
+// 3. Register
 app.post(['/auth/register', '/api/auth/register', '/register', '/api/register'], async (req, res) => {
   try {
     const name = String(req.body?.name || req.body?.fullName || req.body?.full_name || '').trim();
@@ -304,9 +354,8 @@ app.post(['/auth/register', '/api/auth/register', '/register', '/api/register'],
       return res.status(400).json({ success: false, error: 'Full name and phone number or email are required' });
     }
 
-    const passwordHash = password ? await bcrypt.hash(password, 10) : null;
+    const passwordHash = password ? hashPassword(password) : null;
 
-    // If phone already exists without a complete profile, update it cleanly
     if (phone) {
       const existingPhone = await pool.query('SELECT * FROM users WHERE phone = $1 LIMIT 1', [phone]);
       if (existingPhone.rows.length > 0) {
@@ -343,7 +392,7 @@ app.post(['/auth/register', '/api/auth/register', '/register', '/api/register'],
   }
 });
 
-// 4. Login (supports phone-only login when no password is sent, plus password login)
+// 4. Login
 app.post(['/auth/login', '/api/auth/login', '/login', '/api/login'], async (req, res) => {
   try {
     const rawIdentifier = String(
@@ -372,9 +421,8 @@ app.post(['/auth/login', '/api/auth/login', '/login', '/api/login'], async (req,
 
     const userRow = result.rows[0];
 
-    // If a password was supplied and user has a password_hash, verify it
     if (password && userRow.password_hash) {
-      const valid = await bcrypt.compare(password, userRow.password_hash);
+      const valid = verifyPassword(password, userRow.password_hash);
       if (!valid) {
         return res.status(401).json({ success: false, error: 'Invalid credentials' });
       }
@@ -439,7 +487,6 @@ app.get(['/categories', '/api/categories'], async (_req, res) => {
 
 // ==================== ADVERTISEMENTS ====================
 
-// Public feed: ONLY 'active' and 'sold' ads
 app.get(['/ads', '/api/ads'], async (_req, res) => {
   try {
     const result = await pool.query(`
@@ -460,7 +507,6 @@ app.get(['/ads', '/api/ads'], async (_req, res) => {
   }
 });
 
-// Seller's own ads: ALL statuses ('active', 'sold', 'under_review')
 app.get(['/ads/my', '/api/ads/my'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(`
@@ -481,7 +527,6 @@ app.get(['/ads/my', '/api/ads/my'], authenticateToken, async (req, res) => {
   }
 });
 
-// Single ad detail
 app.get(['/ads/:id', '/api/ads/:id'], async (req, res) => {
   try {
     const adId = Number(req.params.id);
@@ -508,7 +553,6 @@ app.get(['/ads/:id', '/api/ads/:id'], async (req, res) => {
   }
 });
 
-// Create new ad
 app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
   try {
     const title = String(req.body?.title || '').trim();
@@ -558,7 +602,6 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
   }
 });
 
-// Edit ad (owner-only)
 app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
   try {
     const adId = Number(req.params.id);
@@ -625,7 +668,6 @@ app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
   }
 });
 
-// Toggle status between 'active' and 'sold' (owner-only)
 app.patch(['/ads/:id/status', '/api/ads/:id/status'], authenticateToken, async (req, res) => {
   try {
     const adId = Number(req.params.id);
@@ -664,7 +706,6 @@ app.patch(['/ads/:id/status', '/api/ads/:id/status'], authenticateToken, async (
   }
 });
 
-// Repost ad (owner-only)
 app.post(['/ads/:id/repost', '/api/ads/:id/repost'], authenticateToken, async (req, res) => {
   try {
     const adId = Number(req.params.id);
@@ -695,7 +736,6 @@ app.post(['/ads/:id/repost', '/api/ads/:id/repost'], authenticateToken, async (r
   }
 });
 
-// Delete ad (owner or admin)
 app.delete(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
   try {
     const adId = Number(req.params.id);
@@ -722,7 +762,6 @@ app.delete(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => 
   }
 });
 
-// Report ad + auto-hide when distinct pending reporters >= 3
 app.post(['/ads/:id/report', '/api/ads/:id/report'], authenticateToken, async (req, res) => {
   try {
     const adId = Number(req.params.id);
@@ -794,3 +833,55 @@ app.get(['/messages', '/api/messages'], authenticateToken, async (req, res) => {
       LEFT JOIN users s ON s.id = m.sender_id
       LEFT JOIN users r ON r.id = m.receiver_id
       LEFT JOIN advertisements a ON a.id = m.advertisement_id
+      WHERE m.sender_id = $1 OR m.receiver_id = $1
+      ORDER BY m.created_at DESC
+    `, [req.user.id]);
+    res.json({ success: true, messages: result.rows });
+  } catch (err) {
+    console.error('GET /messages error:', err);
+    res.status(500).json({ success: false, error: 'Failed to load messages' });
+  }
+});
+
+app.post(['/messages', '/api/messages'], authenticateToken, async (req, res) => {
+  try {
+    const receiverId = Number(req.body?.receiver_id ?? req.body?.receiverId);
+    const adId = req.body?.advertisement_id ?? req.body?.adId ?? null;
+    const content = String(req.body?.content || req.body?.message || '').trim();
+
+    if (!Number.isInteger(receiverId) || receiverId <= 0 || !content) {
+      return res.status(400).json({ success: false, error: 'Receiver and message content are required' });
+    }
+    if (receiverId === Number(req.user.id)) {
+      return res.status(400).json({ success: false, error: 'You cannot message yourself' });
+    }
+
+    const inserted = await pool.query(
+      `INSERT INTO messages (advertisement_id, sender_id, receiver_id, content)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [adId ? Number(adId) : null, req.user.id, receiverId, content]
+    );
+    res.status(201).json({ success: true, message: inserted.rows[0] });
+  } catch (err) {
+    console.error('POST /messages error:', err);
+    res.status(500).json({ success: false, error: 'Failed to send message' });
+  }
+});
+
+// 404 Fallback
+app.use((req, res) => {
+  console.warn(`404 Not Found: ${req.method} ${req.originalUrl}`);
+  res.status(404).json({ success: false, error: `Endpoint not found: ${req.method} ${req.originalUrl}` });
+});
+
+initDb()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`Liyu Gebeya server running on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Failed to initialize database:', err);
+    process.exit(1);
+  });
