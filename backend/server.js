@@ -74,7 +74,6 @@ function normalizePhone(raw) {
   return cleaned;
 }
 
-// Helper: discover live columns in any PostgreSQL table so INSERT never fails on schema drift
 async function getTableColumns(tableName) {
   const res = await pool.query(
     `SELECT column_name, is_nullable, column_default
@@ -107,7 +106,6 @@ async function initDb() {
     );
   `);
 
-  // Safely add missing columns and relax legacy NOT NULL constraints on users
   const userAlters = [
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS name VARCHAR(120)`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(30)`,
@@ -145,7 +143,6 @@ async function initDb() {
     );
   `);
 
-  // Safely ensure all advertisement columns exist & relax legacy NOT NULLs
   const adAlters = [
     `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS user_id INTEGER`,
     `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS category_id INTEGER`,
@@ -239,7 +236,6 @@ function buildAuthPayload(userRow) {
   };
 }
 
-// Dynamic user insert helper that adapts to existing PostgreSQL columns
 async function insertUserDynamic({ name, phone, email, city, googleId, passwordHash }) {
   const cols = await getTableColumns('users');
   const fields = [];
@@ -521,20 +517,26 @@ app.get(['/categories', '/api/categories'], async (_req, res) => {
 
 // ==================== ADVERTISEMENTS ====================
 
-app.get(['/ads', '/api/ads'], async (_req, res) => {
+// Home feed: returns all public listings (active, sold, approved, published, or null status)
+app.get(['/ads', '/api/ads', '/advertisements', '/api/advertisements'], async (_req, res) => {
   try {
     const result = await pool.query(`
       SELECT a.*,
-             u.name AS seller_name,
-             u.phone AS seller_phone,
-             c.name AS category_name
+             COALESCE(a.status, 'active') AS status,
+             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
+             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
       LEFT JOIN categories c ON c.id = a.category_id
-      WHERE COALESCE(a.status, 'active') IN ('active', 'sold')
+      WHERE LOWER(COALESCE(NULLIF(TRIM(a.status), ''), 'active')) NOT IN ('under_review', 'deleted', 'rejected', 'hidden')
       ORDER BY a.created_at DESC
     `);
-    res.json({ success: true, advertisements: result.rows });
+    res.json({
+      success: true,
+      advertisements: result.rows,
+      ads: result.rows
+    });
   } catch (err) {
     console.error('GET /ads error:', err);
     res.status(500).json({ success: false, error: 'Failed to load advertisements' });
@@ -545,16 +547,21 @@ app.get(['/ads/my', '/api/ads/my'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(`
       SELECT a.*,
-             u.name AS seller_name,
-             u.phone AS seller_phone,
-             c.name AS category_name
+             COALESCE(a.status, 'active') AS status,
+             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
+             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
       LEFT JOIN categories c ON c.id = a.category_id
       WHERE a.user_id = $1
       ORDER BY a.created_at DESC
     `, [req.user.id]);
-    res.json({ success: true, advertisements: result.rows });
+    res.json({
+      success: true,
+      advertisements: result.rows,
+      ads: result.rows
+    });
   } catch (err) {
     console.error('GET /ads/my error:', err);
     res.status(500).json({ success: false, error: 'Failed to load your advertisements' });
@@ -569,9 +576,10 @@ app.get(['/ads/:id', '/api/ads/:id'], async (req, res) => {
     }
     const result = await pool.query(`
       SELECT a.*,
-             u.name AS seller_name,
-             u.phone AS seller_phone,
-             c.name AS category_name
+             COALESCE(a.status, 'active') AS status,
+             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
+             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
       LEFT JOIN categories c ON c.id = a.category_id
@@ -617,7 +625,6 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
 
     const imageUrl = req.body?.image_url || req.body?.imageUrl || null;
 
-    // Fetch seller info in case legacy advertisements table has seller_name / seller_phone NOT NULL columns
     const userRes = await pool.query('SELECT name, phone FROM users WHERE id = $1 LIMIT 1', [req.user.id]);
     const sellerRow = userRes.rows[0] || {};
 
@@ -655,9 +662,10 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
 
     const joined = await pool.query(`
       SELECT a.*,
-             u.name AS seller_name,
-             u.phone AS seller_phone,
-             c.name AS category_name
+             COALESCE(a.status, 'active') AS status,
+             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
+             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
       LEFT JOIN categories c ON c.id = a.category_id
@@ -721,9 +729,10 @@ app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
 
     const joined = await pool.query(`
       SELECT a.*,
-             u.name AS seller_name,
-             u.phone AS seller_phone,
-             c.name AS category_name
+             COALESCE(a.status, 'active') AS status,
+             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
+             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
       LEFT JOIN categories c ON c.id = a.category_id
