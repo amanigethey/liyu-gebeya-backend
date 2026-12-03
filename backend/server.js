@@ -21,8 +21,8 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '15mb' }));
-app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+app.use(express.json({ limit: '20mb' }));
+app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 app.use('/uploads', express.static(uploadDir));
 
 const pool = new Pool({
@@ -72,6 +72,56 @@ function normalizePhone(raw) {
     cleaned = '+251' + cleaned;
   }
   return cleaned;
+}
+
+// Helper: resolve ad photo from any request field (URL, data URI, or raw Base64)
+function resolveAdImage(req) {
+  let raw =
+    req.body?.image_url ||
+    req.body?.imageUrl ||
+    req.body?.image ||
+    req.body?.photo ||
+    req.body?.photoUrl ||
+    req.body?.photo_url ||
+    (Array.isArray(req.body?.images) && req.body.images.length > 0 ? req.body.images[0] : null) ||
+    (Array.isArray(req.body?.photos) && req.body.photos.length > 0 ? req.body.photos[0] : null);
+
+  if (!raw || typeof raw !== 'string') return null;
+  raw = raw.trim();
+  if (!raw) return null;
+
+  if (raw.startsWith('http://') || raw.startsWith('https://')) {
+    return raw;
+  }
+
+  try {
+    let ext = 'jpg';
+    let base64Data = raw;
+    const match = raw.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
+    if (match) {
+      ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+      base64Data = match[2];
+    }
+    const fileName = `ad_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const filePath = path.join(uploadDir, fileName);
+    fs.writeFileSync(filePath, Buffer.from(base64Data, 'base64'));
+    const host = req.get('host');
+    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    return `${protocol}://${host}/uploads/${fileName}`;
+  } catch (_e) {
+    return raw.startsWith('data:image/') ? raw : `data:image/jpeg;base64,${raw}`;
+  }
+}
+
+// Helper: attach both image_url and imageUrl so any Android DTO field name works
+function formatAdRow(row) {
+  if (!row) return row;
+  const img = row.image_url || row.imageUrl || null;
+  return {
+    ...row,
+    image_url: img,
+    imageUrl: img
+  };
 }
 
 async function getTableColumns(tableName) {
@@ -271,6 +321,20 @@ async function insertUserDynamic({ name, phone, email, city, googleId, passwordH
 // Health Check
 app.get(['/', '/health', '/api/health'], (_req, res) => {
   res.json({ success: true, service: 'Liyu Gebeya API', status: 'ok' });
+});
+
+// Optional direct image upload endpoint (supports raw Base64 JSON or binary stream)
+app.post(['/upload', '/api/upload', '/ads/upload', '/api/ads/upload'], authenticateToken, (req, res) => {
+  try {
+    const url = resolveAdImage(req);
+    if (!url) {
+      return res.status(400).json({ success: false, error: 'No image data provided' });
+    }
+    res.status(201).json({ success: true, url, image_url: url, imageUrl: url });
+  } catch (err) {
+    console.error('Upload error:', err);
+    res.status(500).json({ success: false, error: `Failed to upload image: ${err.message}` });
+  }
 });
 
 // ==================== AUTH ROUTES ====================
@@ -531,10 +595,11 @@ app.get(['/ads', '/api/ads', '/advertisements', '/api/advertisements'], async (_
       WHERE LOWER(COALESCE(NULLIF(TRIM(a.status), ''), 'active')) NOT IN ('under_review', 'deleted', 'rejected', 'hidden')
       ORDER BY a.created_at DESC
     `);
+    const formatted = result.rows.map(formatAdRow);
     res.json({
       success: true,
-      advertisements: result.rows,
-      ads: result.rows
+      advertisements: formatted,
+      ads: formatted
     });
   } catch (err) {
     console.error('GET /ads error:', err);
@@ -556,10 +621,11 @@ app.get(['/ads/my', '/api/ads/my'], authenticateToken, async (req, res) => {
       WHERE a.user_id = $1
       ORDER BY a.created_at DESC
     `, [req.user.id]);
+    const formatted = result.rows.map(formatAdRow);
     res.json({
       success: true,
-      advertisements: result.rows,
-      ads: result.rows
+      advertisements: formatted,
+      ads: formatted
     });
   } catch (err) {
     console.error('GET /ads/my error:', err);
@@ -587,7 +653,7 @@ app.get(['/ads/:id', '/api/ads/:id'], async (req, res) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, error: 'Advertisement not found' });
     }
-    res.json({ success: true, advertisement: result.rows[0] });
+    res.json({ success: true, advertisement: formatAdRow(result.rows[0]) });
   } catch (err) {
     console.error('GET /ads/:id error:', err);
     res.status(500).json({ success: false, error: 'Failed to load advertisement' });
@@ -622,7 +688,7 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
       }
     }
 
-    const imageUrl = req.body?.image_url || req.body?.imageUrl || null;
+    const imageUrl = resolveAdImage(req);
 
     const userRes = await pool.query('SELECT name, phone FROM users WHERE id = $1 LIMIT 1', [req.user.id]);
     const sellerRow = userRes.rows[0] || {};
@@ -671,7 +737,7 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
       WHERE a.id = $1
     `, [inserted.rows[0].id]);
 
-    res.status(201).json({ success: true, advertisement: joined.rows[0] });
+    res.status(201).json({ success: true, advertisement: formatAdRow(joined.rows[0]) });
   } catch (err) {
     console.error('POST /ads error:', err);
     res.status(500).json({ success: false, error: `Failed to create advertisement: ${err.message}` });
@@ -698,6 +764,7 @@ app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : ad.title;
     const description = typeof req.body?.description === 'string' ? req.body.description.trim() : ad.description;
     const parsedPrice = req.body?.price !== undefined ? Number(req.body.price) : Number(ad.price);
+    const updatedImageUrl = resolveAdImage(req) || ad.image_url;
 
     if (!title || Number.isNaN(parsedPrice) || parsedPrice < 0) {
       return res.status(400).json({ success: false, error: 'Valid title and price are required' });
@@ -721,9 +788,9 @@ app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
 
     await pool.query(
       `UPDATE advertisements
-       SET title = $1, price = $2, description = $3, category_id = $4, updated_at = NOW()
-       WHERE id = $5`,
-      [title, parsedPrice, description, categoryId, adId]
+       SET title = $1, price = $2, description = $3, category_id = $4, image_url = $5, updated_at = NOW()
+       WHERE id = $6`,
+      [title, parsedPrice, description, categoryId, updatedImageUrl, adId]
     );
 
     const joined = await pool.query(`
@@ -738,7 +805,7 @@ app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
       WHERE a.id = $1
     `, [adId]);
 
-    res.json({ success: true, advertisement: joined.rows[0] });
+    res.json({ success: true, advertisement: formatAdRow(joined.rows[0]) });
   } catch (err) {
     console.error('PUT /ads/:id error:', err);
     res.status(500).json({ success: false, error: 'Failed to update advertisement' });
@@ -776,7 +843,7 @@ app.patch(['/ads/:id/status', '/api/ads/:id/status'], authenticateToken, async (
       [nextStatus, adId]
     );
 
-    res.json({ success: true, advertisement: updated.rows[0] });
+    res.json({ success: true, advertisement: formatAdRow(updated.rows[0]) });
   } catch (err) {
     console.error('PATCH /ads/:id/status error:', err);
     res.status(500).json({ success: false, error: 'Failed to update advertisement status' });
@@ -806,7 +873,7 @@ app.post(['/ads/:id/repost', '/api/ads/:id/repost'], authenticateToken, async (r
       [adId]
     );
 
-    res.json({ success: true, advertisement: updated.rows[0] });
+    res.json({ success: true, advertisement: formatAdRow(updated.rows[0]) });
   } catch (err) {
     console.error('POST /ads/:id/repost error:', err);
     res.status(500).json({ success: false, error: 'Failed to repost advertisement' });
