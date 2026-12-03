@@ -517,14 +517,13 @@ app.get(['/categories', '/api/categories'], async (_req, res) => {
 
 // ==================== ADVERTISEMENTS ====================
 
-// Home feed: returns all public listings (active, sold, approved, published, or null status)
 app.get(['/ads', '/api/ads', '/advertisements', '/api/advertisements'], async (_req, res) => {
   try {
     const result = await pool.query(`
       SELECT a.*,
              COALESCE(a.status, 'active') AS status,
-             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
-             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(u.name, 'Seller') AS seller_name,
+             COALESCE(u.phone, '') AS seller_phone,
              COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
@@ -539,7 +538,7 @@ app.get(['/ads', '/api/ads', '/advertisements', '/api/advertisements'], async (_
     });
   } catch (err) {
     console.error('GET /ads error:', err);
-    res.status(500).json({ success: false, error: 'Failed to load advertisements' });
+    res.status(500).json({ success: false, error: `Failed to load advertisements: ${err.message}` });
   }
 });
 
@@ -548,8 +547,8 @@ app.get(['/ads/my', '/api/ads/my'], authenticateToken, async (req, res) => {
     const result = await pool.query(`
       SELECT a.*,
              COALESCE(a.status, 'active') AS status,
-             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
-             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(u.name, 'Seller') AS seller_name,
+             COALESCE(u.phone, '') AS seller_phone,
              COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
@@ -564,7 +563,7 @@ app.get(['/ads/my', '/api/ads/my'], authenticateToken, async (req, res) => {
     });
   } catch (err) {
     console.error('GET /ads/my error:', err);
-    res.status(500).json({ success: false, error: 'Failed to load your advertisements' });
+    res.status(500).json({ success: false, error: `Failed to load your advertisements: ${err.message}` });
   }
 });
 
@@ -577,8 +576,8 @@ app.get(['/ads/:id', '/api/ads/:id'], async (req, res) => {
     const result = await pool.query(`
       SELECT a.*,
              COALESCE(a.status, 'active') AS status,
-             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
-             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(u.name, 'Seller') AS seller_name,
+             COALESCE(u.phone, '') AS seller_phone,
              COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
@@ -663,8 +662,8 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
     const joined = await pool.query(`
       SELECT a.*,
              COALESCE(a.status, 'active') AS status,
-             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
-             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(u.name, 'Seller') AS seller_name,
+             COALESCE(u.phone, '') AS seller_phone,
              COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
@@ -730,8 +729,8 @@ app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
     const joined = await pool.query(`
       SELECT a.*,
              COALESCE(a.status, 'active') AS status,
-             COALESCE(u.name, a.seller_name, 'Seller') AS seller_name,
-             COALESCE(u.phone, a.seller_phone, '') AS seller_phone,
+             COALESCE(u.name, 'Seller') AS seller_name,
+             COALESCE(u.phone, '') AS seller_phone,
              COALESCE(c.name, a.category, '') AS category_name
       FROM advertisements a
       LEFT JOIN users u ON u.id = a.user_id
