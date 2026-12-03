@@ -49,15 +49,16 @@ async function initDb() {
       phone VARCHAR(30) UNIQUE,
       email VARCHAR(160) UNIQUE,
       city VARCHAR(120),
-      google_id VARCHAR(160) UNIQUE,
+      google_id VARCHAR(160),
       password_hash TEXT,
       role VARCHAR(30) DEFAULT 'user',
       created_at TIMESTAMP DEFAULT NOW()
     );
 
-    ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(120);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(160);
+    ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
 
     CREATE TABLE IF NOT EXISTS categories (
       id SERIAL PRIMARY KEY,
@@ -793,55 +794,3 @@ app.get(['/messages', '/api/messages'], authenticateToken, async (req, res) => {
       LEFT JOIN users s ON s.id = m.sender_id
       LEFT JOIN users r ON r.id = m.receiver_id
       LEFT JOIN advertisements a ON a.id = m.advertisement_id
-      WHERE m.sender_id = $1 OR m.receiver_id = $1
-      ORDER BY m.created_at DESC
-    `, [req.user.id]);
-    res.json({ success: true, messages: result.rows });
-  } catch (err) {
-    console.error('GET /messages error:', err);
-    res.status(500).json({ success: false, error: 'Failed to load messages' });
-  }
-});
-
-app.post(['/messages', '/api/messages'], authenticateToken, async (req, res) => {
-  try {
-    const receiverId = Number(req.body?.receiver_id ?? req.body?.receiverId);
-    const adId = req.body?.advertisement_id ?? req.body?.adId ?? null;
-    const content = String(req.body?.content || req.body?.message || '').trim();
-
-    if (!Number.isInteger(receiverId) || receiverId <= 0 || !content) {
-      return res.status(400).json({ success: false, error: 'Receiver and message content are required' });
-    }
-    if (receiverId === Number(req.user.id)) {
-      return res.status(400).json({ success: false, error: 'You cannot message yourself' });
-    }
-
-    const inserted = await pool.query(
-      `INSERT INTO messages (advertisement_id, sender_id, receiver_id, content)
-       VALUES ($1, $2, $3, $4)
-       RETURNING *`,
-      [adId ? Number(adId) : null, req.user.id, receiverId, content]
-    );
-    res.status(201).json({ success: true, message: inserted.rows[0] });
-  } catch (err) {
-    console.error('POST /messages error:', err);
-    res.status(500).json({ success: false, error: 'Failed to send message' });
-  }
-});
-
-// 404 Fallback
-app.use((req, res) => {
-  console.warn(`404 Not Found: ${req.method} ${req.originalUrl}`);
-  res.status(404).json({ success: false, error: `Endpoint not found: ${req.method} ${req.originalUrl}` });
-});
-
-initDb()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`Liyu Gebeya server running on port ${PORT}`);
-    });
-  })
-  .catch((err) => {
-    console.error('Failed to initialize database:', err);
-    process.exit(1);
-  });
