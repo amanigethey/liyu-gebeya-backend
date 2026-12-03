@@ -8,20 +8,16 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'liyu-gebeya-secret-change-in-prod';
 
-// Ensure uploads directory exists
 const uploadDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-// Built-in CORS middleware (no external cors package needed)
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
-  if (req.method === 'OPTIONS') {
-    return res.sendStatus(200);
-  }
+  if (req.method === 'OPTIONS') return res.sendStatus(200);
   next();
 });
 
@@ -29,13 +25,11 @@ app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 app.use('/uploads', express.static(uploadDir));
 
-// PostgreSQL Pool
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_SSL === 'false' ? false : (process.env.DATABASE_URL ? { rejectUnauthorized: false } : false)
 });
 
-// Built-in Password Hashing (zero external dependencies)
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(String(password), salt, 64).toString('hex');
@@ -49,15 +43,11 @@ function verifyPassword(password, storedHash) {
   return key === derivedKey;
 }
 
-// Built-in JWT Sign & Verify (zero external dependencies)
 function signToken(payloadObj) {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
   const payload = Buffer.from(JSON.stringify({ ...payloadObj, exp })).toString('base64url');
-  const signature = crypto
-    .createHmac('sha256', JWT_SECRET)
-    .update(`${header}.${payload}`)
-    .digest('base64url');
+  const signature = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${payload}`).digest('base64url');
   return `${header}.${payload}.${signature}`;
 }
 
@@ -65,19 +55,13 @@ function verifyToken(token) {
   const parts = String(token || '').split('.');
   if (parts.length !== 3) throw new Error('Malformed token');
   const [header, payload, signature] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', JWT_SECRET)
-    .update(`${header}.${payload}`)
-    .digest('base64url');
+  const expectedSig = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${payload}`).digest('base64url');
   if (signature !== expectedSig) throw new Error('Invalid signature');
   const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-  if (decoded.exp && decoded.exp < Math.floor(Date.now() / 1000)) {
-    throw new Error('Token expired');
-  }
+  if (decoded.exp && decoded.exp < Math.floor(Date.now() / 1000)) throw new Error('Token expired');
   return decoded;
 }
 
-// Helper: normalize Ethiopian & international phone numbers
 function normalizePhone(raw) {
   if (!raw) return null;
   let cleaned = String(raw).trim().replace(/[\s\-()]/g, '');
@@ -90,7 +74,24 @@ function normalizePhone(raw) {
   return cleaned;
 }
 
-// Initialize PostgreSQL Tables & Constraints
+// Helper: discover live columns in any PostgreSQL table so INSERT never fails on schema drift
+async function getTableColumns(tableName) {
+  const res = await pool.query(
+    `SELECT column_name, is_nullable, column_default
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = $1`,
+    [tableName]
+  );
+  const map = {};
+  for (const row of res.rows) {
+    map[row.column_name] = {
+      nullable: row.is_nullable === 'YES',
+      hasDefault: row.column_default !== null
+    };
+  }
+  return map;
+}
+
 async function initDb() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
@@ -106,10 +107,22 @@ async function initDb() {
     );
   `);
 
-  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;`);
-  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(120);`);
-  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(160);`);
-  await pool.query(`ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;`);
+  // Safely add missing columns and relax legacy NOT NULL constraints on users
+  const userAlters = [
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS name VARCHAR(120)`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(30)`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(160)`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(120)`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(160)`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(30) DEFAULT 'user'`,
+    `ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL`,
+    `ALTER TABLE users ALTER COLUMN email DROP NOT NULL`,
+    `ALTER TABLE users ALTER COLUMN phone DROP NOT NULL`
+  ];
+  for (const sql of userAlters) {
+    try { await pool.query(sql); } catch (_e) {}
+  }
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS categories (
@@ -130,7 +143,39 @@ async function initDb() {
       created_at TIMESTAMP DEFAULT NOW(),
       updated_at TIMESTAMP DEFAULT NOW()
     );
+  `);
 
+  // Safely ensure all advertisement columns exist & relax legacy NOT NULLs
+  const adAlters = [
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS user_id INTEGER`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS category_id INTEGER`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS category VARCHAR(120)`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS title VARCHAR(200)`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS description TEXT DEFAULT ''`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS price NUMERIC(14, 2) DEFAULT 0`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS price_etb NUMERIC(14, 2) DEFAULT 0`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS image_url TEXT`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS location VARCHAR(120)`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS fuel_type VARCHAR(60)`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS mileage VARCHAR(60)`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS status VARCHAR(30) DEFAULT 'active'`,
+    `ALTER TABLE advertisements ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()`,
+    `ALTER TABLE advertisements ALTER COLUMN price DROP NOT NULL`,
+    `ALTER TABLE advertisements ALTER COLUMN category DROP NOT NULL`
+  ];
+  for (const sql of adAlters) {
+    try { await pool.query(sql); } catch (_e) {}
+  }
+
+  try {
+    await pool.query(`
+      ALTER TABLE advertisements DROP CONSTRAINT IF EXISTS advertisements_status_check;
+      ALTER TABLE advertisements ADD CONSTRAINT advertisements_status_check
+        CHECK (status IN ('active', 'sold', 'under_review'));
+    `);
+  } catch (_e) {}
+
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS ad_reports (
       id SERIAL PRIMARY KEY,
       advertisement_id INTEGER NOT NULL REFERENCES advertisements(id) ON DELETE CASCADE,
@@ -151,27 +196,15 @@ async function initDb() {
     );
   `);
 
-  await pool.query(`
-    ALTER TABLE advertisements
-      DROP CONSTRAINT IF EXISTS advertisements_status_check;
-    ALTER TABLE advertisements
-      ADD CONSTRAINT advertisements_status_check
-      CHECK (status IN ('active', 'sold', 'under_review'));
-  `);
-
   const defaultCategories = [
     'Electronics', 'Vehicles', 'Real Estate', 'Phones & Tablets',
     'Home & Furniture', 'Fashion', 'Jobs & Services', 'Other'
   ];
   for (const name of defaultCategories) {
-    await pool.query(
-      'INSERT INTO categories (name) VALUES ($1) ON CONFLICT (name) DO NOTHING',
-      [name]
-    );
+    await pool.query('INSERT INTO categories (name) VALUES ($1) ON CONFLICT (name) DO NOTHING', [name]);
   }
 }
 
-// JWT Auth Middleware
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'] || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
@@ -190,8 +223,8 @@ function buildAuthPayload(userRow) {
   const user = {
     id: userRow.id,
     name: userRow.name,
-    phone: userRow.phone,
-    email: userRow.email,
+    phone: userRow.phone || userRow.phone_number || null,
+    email: userRow.email || null,
     city: userRow.city || null,
     role: userRow.role || 'user',
     created_at: userRow.created_at
@@ -206,6 +239,39 @@ function buildAuthPayload(userRow) {
   };
 }
 
+// Dynamic user insert helper that adapts to existing PostgreSQL columns
+async function insertUserDynamic({ name, phone, email, city, googleId, passwordHash }) {
+  const cols = await getTableColumns('users');
+  const fields = [];
+  const values = [];
+
+  const add = (colName, val) => {
+    if (cols[colName] && val !== undefined) {
+      fields.push(colName);
+      values.push(val);
+    }
+  };
+
+  add('name', name);
+  if (cols.full_name && !cols.name) add('full_name', name);
+  add('phone', phone);
+  if (cols.phone_number) add('phone_number', phone);
+  add('email', email);
+  add('city', city);
+  add('google_id', googleId);
+  add('password_hash', passwordHash);
+  if (cols.password && !cols.password.nullable && !cols.password.hasDefault) {
+    add('password', passwordHash || 'phone-auth');
+  }
+
+  const placeholders = values.map((_, i) => `$${i + 1}`).join(', ');
+  const res = await pool.query(
+    `INSERT INTO users (${fields.join(', ')}) VALUES (${placeholders}) RETURNING *`,
+    values
+  );
+  return res.rows[0];
+}
+
 // Health Check
 app.get(['/', '/health', '/api/health'], (_req, res) => {
   res.json({ success: true, service: 'Liyu Gebeya API', status: 'ok' });
@@ -213,7 +279,6 @@ app.get(['/', '/health', '/api/health'], (_req, res) => {
 
 // ==================== AUTH ROUTES ====================
 
-// 1. Phone-only Login & Registration (No OTP & No password)
 app.post([
   '/auth/phone', '/api/auth/phone',
   '/auth/phone-login', '/api/auth/phone-login',
@@ -230,11 +295,7 @@ app.post([
       return res.status(400).json({ success: false, error: 'Phone number is required' });
     }
 
-    const existing = await pool.query(
-      'SELECT * FROM users WHERE phone = $1 LIMIT 1',
-      [phone]
-    );
-
+    const existing = await pool.query('SELECT * FROM users WHERE phone = $1 LIMIT 1', [phone]);
     if (existing.rows.length > 0) {
       let userRow = existing.rows[0];
       if (name || city) {
@@ -260,23 +321,16 @@ app.post([
       });
     }
 
-    const inserted = await pool.query(
-      `INSERT INTO users (name, phone, city)
-       VALUES ($1, $2, $3)
-       RETURNING *`,
-      [name, phone, city]
-    );
-
-    const payload = buildAuthPayload(inserted.rows[0]);
+    const newUser = await insertUserDynamic({ name, phone, city });
+    const payload = buildAuthPayload(newUser);
     payload.isNewUser = true;
     return res.status(201).json(payload);
   } catch (err) {
     console.error('Phone auth error:', err);
-    res.status(500).json({ success: false, error: 'Phone authentication failed' });
+    res.status(500).json({ success: false, error: `Phone auth failed: ${err.message}` });
   }
 });
 
-// 2. Google Sign-In
 app.post([
   '/auth/google', '/api/auth/google',
   '/auth/google-login', '/api/auth/google-login'
@@ -296,9 +350,7 @@ app.post([
           if (!name && decoded.name) name = String(decoded.name).trim();
           if (!googleId && (decoded.sub || decoded.user_id)) googleId = String(decoded.sub || decoded.user_id);
         }
-      } catch (_decodeErr) {
-        // Ignore decode errors
-      }
+      } catch (_decodeErr) {}
     }
 
     if (!email && !googleId) {
@@ -313,33 +365,23 @@ app.post([
     if (existing.rows.length > 0) {
       let userRow = existing.rows[0];
       if (googleId && !userRow.google_id) {
-        const updated = await pool.query(
-          'UPDATE users SET google_id = $1 WHERE id = $2 RETURNING *',
-          [googleId, userRow.id]
-        );
+        const updated = await pool.query('UPDATE users SET google_id = $1 WHERE id = $2 RETURNING *', [googleId, userRow.id]);
         userRow = updated.rows[0];
       }
       return res.json(buildAuthPayload(userRow));
     }
 
     const displayName = name || (email ? email.split('@')[0] : 'Liyu User');
-    const inserted = await pool.query(
-      `INSERT INTO users (name, email, google_id)
-       VALUES ($1, $2, $3)
-       RETURNING *`,
-      [displayName, email, googleId]
-    );
-
-    const payload = buildAuthPayload(inserted.rows[0]);
+    const newUser = await insertUserDynamic({ name: displayName, email, googleId });
+    const payload = buildAuthPayload(newUser);
     payload.isNewUser = true;
     return res.status(201).json(payload);
   } catch (err) {
     console.error('Google auth error:', err);
-    res.status(500).json({ success: false, error: 'Google sign-in failed' });
+    res.status(500).json({ success: false, error: `Google sign-in failed: ${err.message}` });
   }
 });
 
-// 3. Register
 app.post(['/auth/register', '/api/auth/register', '/register', '/api/register'], async (req, res) => {
   try {
     const name = String(req.body?.name || req.body?.fullName || req.body?.full_name || '').trim();
@@ -373,14 +415,8 @@ app.post(['/auth/register', '/api/auth/register', '/register', '/api/register'],
       }
     }
 
-    const result = await pool.query(
-      `INSERT INTO users (name, phone, email, city, password_hash)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING *`,
-      [name, phone, email, city, passwordHash]
-    );
-
-    const payload = buildAuthPayload(result.rows[0]);
+    const newUser = await insertUserDynamic({ name, phone, email, city, passwordHash });
+    const payload = buildAuthPayload(newUser);
     payload.isNewUser = true;
     res.status(201).json(payload);
   } catch (err) {
@@ -388,11 +424,10 @@ app.post(['/auth/register', '/api/auth/register', '/register', '/api/register'],
       return res.status(409).json({ success: false, error: 'Phone or email already registered' });
     }
     console.error('Register error:', err);
-    res.status(500).json({ success: false, error: 'Registration failed' });
+    res.status(500).json({ success: false, error: `Registration failed: ${err.message}` });
   }
 });
 
-// 4. Login
 app.post(['/auth/login', '/api/auth/login', '/login', '/api/login'], async (req, res) => {
   try {
     const rawIdentifier = String(
@@ -420,7 +455,6 @@ app.post(['/auth/login', '/api/auth/login', '/login', '/api/login'], async (req,
     }
 
     const userRow = result.rows[0];
-
     if (password && userRow.password_hash) {
       const valid = verifyPassword(password, userRow.password_hash);
       if (!valid) {
@@ -431,7 +465,7 @@ app.post(['/auth/login', '/api/auth/login', '/login', '/api/login'], async (req,
     res.json(buildAuthPayload(userRow));
   } catch (err) {
     console.error('Login error:', err);
-    res.status(500).json({ success: false, error: 'Login failed' });
+    res.status(500).json({ success: false, error: `Login failed: ${err.message}` });
   }
 });
 
@@ -557,31 +591,66 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
   try {
     const title = String(req.body?.title || '').trim();
     const description = String(req.body?.description || '').trim();
-    const price = Number(req.body?.price ?? req.body?.price_etb ?? 0);
+    const price = Number(req.body?.price ?? req.body?.price_etb ?? req.body?.priceEtb ?? 0);
     const location = req.body?.location ? String(req.body.location).trim() : null;
+    const fuelType = req.body?.fuelType || req.body?.fuel_type || null;
+    const mileage = req.body?.mileage ? String(req.body.mileage).trim() : null;
 
     if (!title || Number.isNaN(price) || price < 0) {
       return res.status(400).json({ success: false, error: 'Valid title and price are required' });
     }
 
     let categoryId = null;
-    if (req.body?.category_id) {
-      categoryId = Number(req.body.category_id);
-    } else if (typeof req.body?.category === 'string' && req.body.category.trim()) {
+    let categoryName = typeof req.body?.category === 'string' ? req.body.category.trim() : null;
+    if (req.body?.category_id || req.body?.categoryId) {
+      categoryId = Number(req.body.category_id ?? req.body.categoryId);
+    } else if (categoryName) {
       const catRes = await pool.query(
-        'SELECT id FROM categories WHERE LOWER(name) = LOWER($1) LIMIT 1',
-        [req.body.category.trim()]
+        'SELECT id, name FROM categories WHERE LOWER(name) = LOWER($1) LIMIT 1',
+        [categoryName]
       );
-      if (catRes.rows.length > 0) categoryId = catRes.rows[0].id;
+      if (catRes.rows.length > 0) {
+        categoryId = catRes.rows[0].id;
+        categoryName = catRes.rows[0].name;
+      }
     }
 
     const imageUrl = req.body?.image_url || req.body?.imageUrl || null;
 
+    // Fetch seller info in case legacy advertisements table has seller_name / seller_phone NOT NULL columns
+    const userRes = await pool.query('SELECT name, phone FROM users WHERE id = $1 LIMIT 1', [req.user.id]);
+    const sellerRow = userRes.rows[0] || {};
+
+    const cols = await getTableColumns('advertisements');
+    const fields = [];
+    const values = [];
+    const add = (colName, val) => {
+      if (cols[colName] && val !== undefined) {
+        fields.push(colName);
+        values.push(val);
+      }
+    };
+
+    add('user_id', req.user.id);
+    if (cols.seller_id) add('seller_id', req.user.id);
+    if (cols.seller_name) add('seller_name', sellerRow.name || 'Seller');
+    if (cols.seller_phone) add('seller_phone', sellerRow.phone || '');
+    add('category_id', categoryId);
+    if (cols.category) add('category', categoryName || 'Other');
+    add('title', title);
+    add('description', description);
+    add('price', price);
+    if (cols.price_etb) add('price_etb', price);
+    add('image_url', imageUrl);
+    add('location', location);
+    if (cols.fuel_type && fuelType) add('fuel_type', String(fuelType));
+    if (cols.mileage && mileage) add('mileage', mileage);
+    add('status', 'active');
+
+    const placeholders = values.map((_, i) => `$${i + 1}`).join(', ');
     const inserted = await pool.query(
-      `INSERT INTO advertisements (user_id, category_id, title, description, price, image_url, location, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')
-       RETURNING id`,
-      [req.user.id, categoryId, title, description, price, imageUrl, location]
+      `INSERT INTO advertisements (${fields.join(', ')}) VALUES (${placeholders}) RETURNING id`,
+      values
     );
 
     const joined = await pool.query(`
@@ -598,7 +667,7 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
     res.status(201).json({ success: true, advertisement: joined.rows[0] });
   } catch (err) {
     console.error('POST /ads error:', err);
-    res.status(500).json({ success: false, error: 'Failed to create advertisement' });
+    res.status(500).json({ success: false, error: `Failed to create advertisement: ${err.message}` });
   }
 });
 
