@@ -3,7 +3,6 @@ const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { Pool } = require('pg');
-const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 
@@ -27,16 +26,6 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_SSL === 'false' ? false : (process.env.DATABASE_URL ? { rejectUnauthorized: false } : false)
 });
-
-// Multer storage for optional multipart image uploads
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, uploadDir),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '.jpg');
-    cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
-  }
-});
-const upload = multer({ storage });
 
 // Initialize PostgreSQL Tables & Constraints
 async function initDb() {
@@ -322,7 +311,7 @@ app.get(['/ads/:id', '/api/ads/:id'], async (req, res) => {
 });
 
 // Create new ad
-app.post(['/ads', '/api/ads'], authenticateToken, upload.single('image'), async (req, res) => {
+app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
   try {
     const title = String(req.body?.title || '').trim();
     const description = String(req.body?.description || '').trim();
@@ -344,10 +333,7 @@ app.post(['/ads', '/api/ads'], authenticateToken, upload.single('image'), async 
       if (catRes.rows.length > 0) categoryId = catRes.rows[0].id;
     }
 
-    let imageUrl = req.body?.image_url || req.body?.imageUrl || null;
-    if (req.file) {
-      imageUrl = `/uploads/${req.file.filename}`;
-    }
+    const imageUrl = req.body?.image_url || req.body?.imageUrl || null;
 
     const inserted = await pool.query(
       `INSERT INTO advertisements (user_id, category_id, title, description, price, image_url, location, status)
