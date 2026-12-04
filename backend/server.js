@@ -9,7 +9,7 @@ let admin = null;
 try {
   admin = require('firebase-admin');
 } catch (e) {
-  console.warn('firebase-admin package not installed yet; running with PostgreSQL notifications only.');
+  console.warn('firebase-admin not installed yet; running with PostgreSQL notifications only.');
 }
 
 const app = express();
@@ -41,7 +41,7 @@ if (admin && !admin.apps.length && process.env.FIREBASE_SERVICE_ACCOUNT) {
 }
 
 // ==========================================
-// DATABASE INIT & AUTO-MIGRATION
+// DATABASE INITIALIZATION & AUTO-MIGRATION
 // ==========================================
 async function initDb() {
   const client = await pool.connect();
@@ -64,6 +64,7 @@ async function initDb() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance NUMERIC(12,2) DEFAULT 0;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN DEFAULT FALSE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
 
       CREATE TABLE IF NOT EXISTS ads (
         id SERIAL PRIMARY KEY,
@@ -82,6 +83,12 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
+
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active';
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS is_sponsored BOOLEAN DEFAULT FALSE;
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS sponsored_until TIMESTAMPTZ;
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS views INTEGER DEFAULT 0;
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
 
       CREATE TABLE IF NOT EXISTS saved_ads (
         id SERIAL PRIMARY KEY,
@@ -142,14 +149,14 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
-    console.log('PostgreSQL schema verified.');
+    console.log('PostgreSQL tables and columns verified.');
   } finally {
     client.release();
   }
 }
 
 // ==========================================
-// NOTIFICATION DISPATCHER (DB + OPTIONAL FCM)
+// HELPERS: NOTIFICATIONS & CASCADE DELETE
 // ==========================================
 async function dispatchNotification({ userIds = null, title, message, type = 'system', referenceId = '' }) {
   let targetRows = [];
@@ -164,7 +171,7 @@ async function dispatchNotification({ userIds = null, title, message, type = 'sy
   } else {
     const res = await pool.query(
       `INSERT INTO notifications (user_id, title, message, type, reference_id)
-       SELECT id, $1, $2, $3, $4 FROM users WHERE is_banned = FALSE
+       SELECT id, $1, $2, $3, $4 FROM users WHERE COALESCE(is_banned, FALSE) = FALSE
        RETURNING user_id`,
       [title, message, type, String(referenceId)]
     );
@@ -184,7 +191,11 @@ async function dispatchNotification({ userIds = null, title, message, type = 'sy
       const fcmRes = await admin.messaging().sendEachForMulticast({
         tokens: batch,
         notification: { title, body: message },
-        data: { type: String(type), reference_id: String(referenceId) }
+        data: { type: String(type), reference_id: String(referenceId) },
+        android: {
+          priority: 'high',
+          notification: { channelId: 'liyu_gebeya_default', sound: 'default' }
+        }
       });
       pushedCount += fcmRes.successCount;
     }
@@ -192,8 +203,27 @@ async function dispatchNotification({ userIds = null, title, message, type = 'sy
   return { stored: targetRows.length, pushed: pushedCount };
 }
 
+async function deleteAdCascade(adId) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE ad_id = $1)`, [adId]).catch(() => {});
+    await client.query(`DELETE FROM conversations WHERE ad_id = $1`, [adId]).catch(() => {});
+    await client.query(`DELETE FROM reports WHERE ad_id = $1`, [adId]).catch(() => {});
+    await client.query(`DELETE FROM saved_ads WHERE ad_id = $1`, [adId]).catch(() => {});
+    const res = await client.query(`DELETE FROM ads WHERE id = $1 RETURNING id, user_id, title`, [adId]);
+    await client.query('COMMIT');
+    return res.rows[0] || null;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 // ==========================================
-// AUTH MIDDLEWARES
+// MIDDLEWARES
 // ==========================================
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
@@ -232,7 +262,7 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.2-safe-boot',
+    version: 'v6.3-resilient-admin',
     fcm_enabled: fcmEnabled
   });
 });
@@ -318,7 +348,7 @@ app.post(['/auth/google', '/api/auth/google'], async (req, res) => {
 });
 
 // ==========================================
-// USERS, SAVED ADS & NOTIFICATIONS (MATCHES LOGS)
+// USERS, SAVED ADS & NOTIFICATIONS
 // ==========================================
 app.put(['/users/profile', '/users/me', '/api/users/profile'], authenticateToken, async (req, res) => {
   try {
@@ -345,15 +375,14 @@ app.post(['/users/fcm-token', '/users/me/fcm-token', '/api/users/fcm-token'], au
   }
 });
 
-// GET /users/:id/ads (From runtime log screenshot!)
-app.get(['/users/:id/ads', '/api/users/:id/ads'], async (req, res) => {
+app.get(['/users/:id/ads', '/api/users/:id/ads'], optionalAuth, async (req, res) => {
   try {
     const userId = req.params.id === 'me' && req.user ? req.user.id : req.params.id;
     const result = await pool.query(
       `SELECT a.*, u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
-       FROM ads a JOIN users u ON a.user_id = u.id
-       WHERE a.user_id = $1 AND a.status <> 'deleted'
-       ORDER BY a.created_at DESC`,
+       FROM ads a LEFT JOIN users u ON a.user_id = u.id
+       WHERE a.user_id = $1 AND COALESCE(a.status, 'active') <> 'deleted'
+       ORDER BY a.id DESC`,
       [userId]
     );
     res.json(result.rows);
@@ -362,11 +391,10 @@ app.get(['/users/:id/ads', '/api/users/:id/ads'], async (req, res) => {
   }
 });
 
-// GET /users/me/notifications & /notifications (From runtime log screenshot!)
 app.get(['/users/me/notifications', '/notifications', '/api/notifications'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT * FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      `SELECT * FROM notifications WHERE user_id = $1 ORDER BY id DESC LIMIT 50`,
       [req.user.id]
     );
     res.json(result.rows);
@@ -394,12 +422,12 @@ app.post(['/users/me/notifications/read-all', '/notifications/read-all', '/api/n
 });
 
 // ==========================================
-// ADS CRUD & SAVE/FAVORITE (MATCHES LOGS)
+// ADVERTISEMENTS CRUD & SAVED ADS
 // ==========================================
 app.get(['/ads', '/api/ads'], optionalAuth, async (req, res) => {
   try {
     const { category, search, user_id } = req.query;
-    const conditions = [`a.status = 'active'`];
+    const conditions = [`COALESCE(a.status, 'active') = 'active'`];
     const params = [];
 
     if (user_id) {
@@ -419,9 +447,9 @@ app.get(['/ads', '/api/ads'], optionalAuth, async (req, res) => {
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const result = await pool.query(
       `SELECT a.*, u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
-       FROM ads a JOIN users u ON a.user_id = u.id
+       FROM ads a LEFT JOIN users u ON a.user_id = u.id
        ${whereClause}
-       ORDER BY a.is_sponsored DESC, a.created_at DESC
+       ORDER BY COALESCE(a.is_sponsored, FALSE) DESC, a.id DESC
        LIMIT 100`,
       params
     );
@@ -437,9 +465,9 @@ app.get(['/ads/saved', '/users/me/saved-ads', '/api/ads/saved'], authenticateTok
       `SELECT a.*, u.name AS seller_name, u.phone AS seller_phone
        FROM saved_ads s
        JOIN ads a ON s.ad_id = a.id
-       JOIN users u ON a.user_id = u.id
+       LEFT JOIN users u ON a.user_id = u.id
        WHERE s.user_id = $1
-       ORDER BY s.created_at DESC`,
+       ORDER BY s.id DESC`,
       [req.user.id]
     );
     res.json(result.rows);
@@ -448,7 +476,6 @@ app.get(['/ads/saved', '/users/me/saved-ads', '/api/ads/saved'], authenticateTok
   }
 });
 
-// POST /ads/:id/save (From runtime log screenshot!)
 app.post(['/ads/:id/save', '/api/ads/:id/save'], authenticateToken, async (req, res) => {
   try {
     const existing = await pool.query(
@@ -500,8 +527,9 @@ app.post(['/ads/:id/repost', '/api/ads/:id/repost'], authenticateToken, async (r
 
 app.delete(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query(`DELETE FROM ads WHERE id = $1 AND user_id = $2 RETURNING id`, [req.params.id, req.user.id]);
-    if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
+    const check = await pool.query(`SELECT id FROM ads WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
+    if (!check.rows.length) return res.status(404).json({ error: 'Ad not found' });
+    await deleteAdCascade(req.params.id);
     res.json({ success: true, id: req.params.id });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -509,9 +537,8 @@ app.delete(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => 
 });
 
 // ==========================================
-// CONVERSATIONS & MESSAGES (MATCHES LOGS)
+// CONVERSATIONS & MESSAGES
 // ==========================================
-// GET /conversations (From runtime log screenshot!)
 app.get(['/conversations', '/api/conversations'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
@@ -556,9 +583,9 @@ app.get(['/conversations/:id/messages', '/api/conversations/:id/messages'], auth
   try {
     const result = await pool.query(
       `SELECT m.*, u.name AS sender_name
-       FROM messages m JOIN users u ON m.sender_id = u.id
+       FROM messages m LEFT JOIN users u ON m.sender_id = u.id
        WHERE m.conversation_id = $1
-       ORDER BY m.created_at ASC`,
+       ORDER BY m.id ASC`,
       [req.params.id]
     );
     res.json(result.rows);
@@ -605,7 +632,7 @@ app.post(['/conversations/:id/messages', '/api/conversations/:id/messages'], aut
 });
 
 // ==========================================
-// REPORTS & ADMIN ROUTES
+// REPORTS (3+ FLAGS AUTO-QUARANTINE)
 // ==========================================
 app.post(['/ads/:id/report', '/api/ads/:id/report'], authenticateToken, async (req, res) => {
   try {
@@ -620,7 +647,19 @@ app.post(['/ads/:id/report', '/api/ads/:id/report'], authenticateToken, async (r
       [req.params.id]
     );
     if (countRes.rows[0].total >= 3) {
-      await pool.query(`UPDATE ads SET status = 'under_review' WHERE id = $1`, [req.params.id]);
+      const adRes = await pool.query(
+        `UPDATE ads SET status = 'under_review' WHERE id = $1 RETURNING user_id, title`,
+        [req.params.id]
+      );
+      if (adRes.rows.length) {
+        await dispatchNotification({
+          userIds: [adRes.rows[0].user_id],
+          title: 'Listing Under Review',
+          message: `Your ad "${adRes.rows[0].title}" received multiple reports and is under review.`,
+          type: 'moderation',
+          referenceId: req.params.id
+        });
+      }
     }
     res.json({ success: true, total_reports: countRes.rows[0].total });
   } catch (err) {
@@ -628,15 +667,93 @@ app.post(['/ads/:id/report', '/api/ads/:id/report'], authenticateToken, async (r
   }
 });
 
+// ==========================================
+// RESILIENT ADMIN CONTROL CENTER ENDPOINTS
+// ==========================================
 app.get(['/admin/overview', '/api/admin/overview'], requireAdmin, async (req, res) => {
   try {
-    const [ads, users, reports, wallet] = await Promise.all([
-      pool.query(`SELECT a.*, u.name AS seller_name, u.phone AS seller_phone FROM ads a JOIN users u ON a.user_id = u.id ORDER BY a.created_at DESC LIMIT 200`),
-      pool.query(`SELECT id, name, email, phone, wallet_balance, is_banned, (fcm_token IS NOT NULL AND fcm_token <> '') AS has_fcm, created_at FROM users ORDER BY created_at DESC LIMIT 200`),
-      pool.query(`SELECT r.*, a.title AS ad_title, u.name AS reporter_name FROM reports r LEFT JOIN ads a ON r.ad_id = a.id LEFT JOIN users u ON r.reporter_id = u.id ORDER BY r.created_at DESC LIMIT 100`),
-      pool.query(`SELECT * FROM wallet_transactions ORDER BY created_at DESC LIMIT 100`)
+    const safeQuery = async (sql) => {
+      try {
+        const r = await pool.query(sql);
+        return r.rows;
+      } catch (e) {
+        console.error('Admin sub-query warning:', e.message);
+        return [];
+      }
+    };
+
+    const [ads, users, reports, transactions] = await Promise.all([
+      safeQuery(`
+        SELECT a.*, u.name AS seller_name, u.phone AS seller_phone
+        FROM ads a
+        LEFT JOIN users u ON a.user_id = u.id
+        ORDER BY a.id DESC LIMIT 200
+      `),
+      safeQuery(`
+        SELECT id, name, email, phone,
+               COALESCE(wallet_balance, 0) AS wallet_balance,
+               COALESCE(is_banned, FALSE) AS is_banned,
+               (fcm_token IS NOT NULL AND fcm_token <> '') AS has_fcm,
+               created_at
+        FROM users
+        ORDER BY id DESC LIMIT 200
+      `),
+      safeQuery(`
+        SELECT r.*, a.title AS ad_title, u.name AS reporter_name
+        FROM reports r
+        LEFT JOIN ads a ON r.ad_id = a.id
+        LEFT JOIN users u ON r.reporter_id = u.id
+        ORDER BY r.id DESC LIMIT 100
+      `),
+      safeQuery(`SELECT * FROM wallet_transactions ORDER BY id DESC LIMIT 100`)
     ]);
-    res.json({ ads: ads.rows, users: users.rows, reports: reports.rows, transactions: wallet.rows, fcm_enabled: fcmEnabled });
+
+    res.json({ ads, users, reports, transactions, fcm_enabled: fcmEnabled });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch(['/admin/ads/:id/status', '/api/admin/ads/:id/status'], requireAdmin, async (req, res) => {
+  try {
+    const { status } = req.body;
+    const result = await pool.query(
+      `UPDATE ads SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [status, req.params.id]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete(['/admin/ads/:id', '/api/admin/ads/:id'], requireAdmin, async (req, res) => {
+  try {
+    const deleted = await deleteAdCascade(req.params.id);
+    if (deleted && deleted.user_id) {
+      await dispatchNotification({
+        userIds: [deleted.user_id],
+        title: 'Listing Removed by Admin',
+        message: `Your ad "${deleted.title}" was removed for policy compliance.`,
+        type: 'moderation',
+        referenceId: req.params.id
+      });
+    }
+    res.json({ success: true, deleted_id: req.params.id });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch(['/admin/users/:id/ban', '/api/admin/users/:id/ban'], requireAdmin, async (req, res) => {
+  try {
+    const { is_banned } = req.body;
+    const result = await pool.query(
+      `UPDATE users SET is_banned = $1 WHERE id = $2 RETURNING id, name, is_banned`,
+      [Boolean(is_banned), req.params.id]
+    );
+    res.json(result.rows[0] || { success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -649,7 +766,13 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
     if (!title || !finalBody) return res.status(400).json({ error: 'title and body are required' });
 
     const userIds = user_id ? [Number(user_id)] : null;
-    const stats = await dispatchNotification({ userIds, title: title.trim(), message: finalBody.trim(), type, referenceId: reference_id });
+    const stats = await dispatchNotification({
+      userIds,
+      title: title.trim(),
+      message: finalBody.trim(),
+      type,
+      referenceId: reference_id
+    });
 
     res.json({
       success: true,
@@ -663,22 +786,13 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
   }
 });
 
-app.delete(['/admin/ads/:id', '/api/admin/ads/:id'], requireAdmin, async (req, res) => {
-  try {
-    await pool.query(`DELETE FROM ads WHERE id = $1`, [req.params.id]);
-    res.json({ success: true, deleted_id: req.params.id });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
 // ==========================================
 // START SERVER
 // ==========================================
 initDb()
   .then(() => {
     app.listen(PORT, '0.0.0.0', () => {
-      console.log(`Liyu Gebeya API v6.2 listening on 0.0.0.0:${PORT}`);
+      console.log(`Liyu Gebeya API v6.3 listening on 0.0.0.0:${PORT}`);
     });
   })
   .catch(err => {
