@@ -41,7 +41,7 @@ if (admin && !admin.apps.length && process.env.FIREBASE_SERVICE_ACCOUNT) {
 }
 
 // ==========================================
-// DATABASE INITIALIZATION & FULL AUTO-MIGRATION
+// DATABASE INITIALIZATION & SAFE MIGRATIONS
 // ==========================================
 async function initDb() {
   const client = await pool.connect();
@@ -61,6 +61,7 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS google_uid TEXT;
@@ -69,6 +70,16 @@ async function initDb() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance NUMERIC(12,2) DEFAULT 0;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN DEFAULT FALSE;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+
+      DO $$ BEGIN
+        ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
+
+      DO $$ BEGIN
+        ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+      EXCEPTION WHEN OTHERS THEN NULL;
+      END $$;
 
       CREATE TABLE IF NOT EXISTS ads (
         id SERIAL PRIMARY KEY,
@@ -130,6 +141,9 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE;
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+
       CREATE TABLE IF NOT EXISTS reports (
         id SERIAL PRIMARY KEY,
         ad_id INTEGER REFERENCES ads(id) ON DELETE CASCADE,
@@ -168,11 +182,6 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
-
-    // Safely drop legacy NOT NULL constraints on email/password_hash if they exist
-    await client.query(`ALTER TABLE users ALTER COLUMN email DROP NOT NULL`).catch(() => {});
-    await client.query(`ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL`).catch(() => {});
-
     console.log('PostgreSQL tables and columns verified.');
   } finally {
     client.release();
@@ -180,9 +189,18 @@ async function initDb() {
 }
 
 // ==========================================
-// HELPERS: NOTIFICATIONS, IMAGES & CASCADE DELETE
+// HELPERS: PHONE, IMAGES, NOTIFICATIONS, DELETE
 // ==========================================
-function normalizeImages(images, imageUrl) {
+function normalizeEthPhone(raw) {
+  if (!raw) return null;
+  let p = String(raw).replace(/[\s\-()]/g, '');
+  if (p.startsWith('+251')) p = '0' + p.slice(4);
+  else if (p.startsWith('251') && p.length === 12) p = '0' + p.slice(3);
+  else if (/^[97]\d{8}$/.test(p)) p = '0' + p;
+  return p || null;
+}
+
+function normalizeImages(images, imageUrl, image) {
   if (Array.isArray(images)) return images.filter(Boolean);
   if (typeof images === 'string' && images.trim()) {
     try {
@@ -192,8 +210,9 @@ function normalizeImages(images, imageUrl) {
       return [images.trim()];
     }
   }
-  if (typeof imageUrl === 'string' && imageUrl.trim()) {
-    return [imageUrl.trim()];
+  const single = imageUrl || image;
+  if (typeof single === 'string' && single.trim()) {
+    return [single.trim()];
   }
   return [];
 }
@@ -302,26 +321,27 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.4-fixed',
+    version: 'v6.5-full-sync',
     fcm_enabled: fcmEnabled
   });
 });
 
 // ==========================================
-// AUTHENTICATION
+// AUTHENTICATION (GOOGLE, EMAIL & PASSWORDLESS PHONE)
 // ==========================================
 app.post(['/auth/register', '/api/auth/register'], async (req, res) => {
   try {
     const { name, email, phone, password } = req.body;
-    if (!name || (!email && !phone) || !password) {
-      return res.status(400).json({ error: 'Name, email or phone, and password are required' });
+    const normPhone = normalizeEthPhone(phone);
+    if (!name || (!email && !normPhone)) {
+      return res.status(400).json({ error: 'Name and email or phone are required' });
     }
-    const hash = await bcrypt.hash(password, 10);
+    const hash = password ? await bcrypt.hash(password, 10) : null;
     const result = await pool.query(
       `INSERT INTO users (name, email, phone, password_hash)
        VALUES ($1, $2, $3, $4)
        RETURNING id, name, email, phone, avatar_url, wallet_balance`,
-      [name.trim(), email ? email.trim().toLowerCase() : null, phone ? phone.trim() : null, hash]
+      [name.trim(), email ? email.trim().toLowerCase() : null, normPhone, hash]
     );
     const user = result.rows[0];
     const token = jwt.sign({ id: user.id, email: user.email, phone: user.phone }, JWT_SECRET, { expiresIn: '30d' });
@@ -332,20 +352,75 @@ app.post(['/auth/register', '/api/auth/register'], async (req, res) => {
   }
 });
 
+app.post(['/auth/phone', '/api/auth/phone', '/auth/phone-login', '/api/auth/phone-login'], async (req, res) => {
+  try {
+    const { phone, identifier, name } = req.body;
+    const normPhone = normalizeEthPhone(phone || identifier);
+    if (!normPhone) return res.status(400).json({ error: 'Valid phone number required' });
+
+    let result = await pool.query(`SELECT * FROM users WHERE phone = $1 LIMIT 1`, [normPhone]);
+    let user = result.rows[0];
+
+    if (!user) {
+      const displayName = (name && name.trim()) ? name.trim() : `User ${normPhone.slice(-4)}`;
+      const insert = await pool.query(
+        `INSERT INTO users (name, phone) VALUES ($1, $2) RETURNING *`,
+        [displayName, normPhone]
+      );
+      user = insert.rows[0];
+    } else if (user.is_banned) {
+      return res.status(403).json({ error: 'Account suspended' });
+    }
+
+    const token = jwt.sign({ id: user.id, email: user.email, phone: user.phone }, JWT_SECRET, { expiresIn: '30d' });
+    res.json({
+      token,
+      user: { id: user.id, name: user.name, email: user.email, phone: user.phone, avatar_url: user.avatar_url, wallet_balance: user.wallet_balance }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post(['/auth/login', '/api/auth/login'], async (req, res) => {
   try {
-    const { identifier, email, phone, password } = req.body;
-    const loginId = (identifier || email || phone || '').trim();
-    if (!loginId || !password) return res.status(400).json({ error: 'Email/phone and password required' });
+    const { identifier, email, phone, password, name } = req.body;
+    const rawId = (identifier || email || phone || '').trim();
+    if (!rawId) return res.status(400).json({ error: 'Email or phone required' });
 
+    const isPhoneInput = !rawId.includes('@') && /^\+?\d{9,15}$/.test(rawId.replace(/[\s\-()]/g, ''));
+    if (!password && isPhoneInput) {
+      const normPhone = normalizeEthPhone(rawId);
+      let result = await pool.query(`SELECT * FROM users WHERE phone = $1 LIMIT 1`, [normPhone]);
+      let user = result.rows[0];
+      if (!user) {
+        const displayName = (name && name.trim()) ? name.trim() : `User ${normPhone.slice(-4)}`;
+        const insert = await pool.query(
+          `INSERT INTO users (name, phone) VALUES ($1, $2) RETURNING *`,
+          [displayName, normPhone]
+        );
+        user = insert.rows[0];
+      } else if (user.is_banned) {
+        return res.status(403).json({ error: 'Account suspended' });
+      }
+      const token = jwt.sign({ id: user.id, email: user.email, phone: user.phone }, JWT_SECRET, { expiresIn: '30d' });
+      return res.json({
+        token,
+        user: { id: user.id, name: user.name, email: user.email, phone: user.phone, avatar_url: user.avatar_url, wallet_balance: user.wallet_balance }
+      });
+    }
+
+    if (!password) return res.status(400).json({ error: 'Email/phone and password required' });
+
+    const normPhone = normalizeEthPhone(rawId);
     const result = await pool.query(
-      `SELECT * FROM users WHERE LOWER(email) = LOWER($1) OR phone = $1 LIMIT 1`,
-      [loginId]
+      `SELECT * FROM users WHERE LOWER(email) = LOWER($1) OR phone = $1 OR phone = $2 LIMIT 1`,
+      [rawId, normPhone]
     );
     const user = result.rows[0];
     if (!user) return res.status(404).json({ error: 'Account not found' });
     if (user.is_banned) return res.status(403).json({ error: 'Account suspended' });
-    if (!user.password_hash) return res.status(400).json({ error: 'Please sign in with Google' });
+    if (!user.password_hash) return res.status(400).json({ error: 'Please sign in with Google or Phone' });
 
     const valid = await bcrypt.compare(password, user.password_hash);
     if (!valid) return res.status(401).json({ error: 'Invalid credentials' });
@@ -390,13 +465,14 @@ app.post(['/auth/google', '/api/auth/google'], async (req, res) => {
 // ==========================================
 // USERS, SAVED ADS & NOTIFICATIONS
 // ==========================================
-app.put(['/users/profile', '/users/me', '/api/users/profile'], authenticateToken, async (req, res) => {
+app.put(['/users/profile', '/users/me', '/api/users/profile', '/api/users/me'], authenticateToken, async (req, res) => {
   try {
     const { name, phone, avatar_url } = req.body;
+    const normPhone = phone ? normalizeEthPhone(phone) : null;
     const result = await pool.query(
       `UPDATE users SET name = COALESCE($1, name), phone = COALESCE($2, phone), avatar_url = COALESCE($3, avatar_url)
        WHERE id = $4 RETURNING id, name, email, phone, avatar_url, wallet_balance`,
-      [name || null, phone || null, avatar_url || null, req.user.id]
+      [name || null, normPhone, avatar_url || null, req.user.id]
     );
     res.json({ user: result.rows[0] });
   } catch (err) {
@@ -404,7 +480,7 @@ app.put(['/users/profile', '/users/me', '/api/users/profile'], authenticateToken
   }
 });
 
-app.post(['/users/fcm-token', '/users/me/fcm-token', '/api/users/fcm-token'], authenticateToken, async (req, res) => {
+app.post(['/users/fcm-token', '/users/me/fcm-token', '/api/users/fcm-token', '/api/users/me/fcm-token'], authenticateToken, async (req, res) => {
   try {
     const { fcm_token } = req.body;
     if (!fcm_token) return res.status(400).json({ error: 'fcm_token required' });
@@ -426,7 +502,7 @@ app.get(['/users/:id/ads', '/api/users/:id/ads'], optionalAuth, async (req, res)
     }
 
     const result = await pool.query(
-      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
+      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images, a.images->>0 AS image_url,
               u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
        FROM ads a LEFT JOIN users u ON a.user_id = u.id
        WHERE a.user_id = $1 AND COALESCE(a.status, 'active') <> 'deleted'
@@ -439,7 +515,7 @@ app.get(['/users/:id/ads', '/api/users/:id/ads'], optionalAuth, async (req, res)
   }
 });
 
-app.get(['/users/me/notifications', '/notifications', '/api/notifications'], authenticateToken, async (req, res) => {
+app.get(['/users/me/notifications', '/notifications', '/api/notifications', '/api/users/me/notifications'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT * FROM notifications WHERE user_id = $1 ORDER BY id DESC LIMIT 50`,
@@ -494,7 +570,7 @@ app.get(['/ads', '/api/ads'], optionalAuth, async (req, res) => {
 
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const result = await pool.query(
-      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
+      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images, a.images->>0 AS image_url,
               u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
        FROM ads a LEFT JOIN users u ON a.user_id = u.id
        ${whereClause}
@@ -508,10 +584,10 @@ app.get(['/ads', '/api/ads'], optionalAuth, async (req, res) => {
   }
 });
 
-app.get(['/ads/saved', '/users/me/saved-ads', '/api/ads/saved'], authenticateToken, async (req, res) => {
+app.get(['/ads/saved', '/users/me/saved-ads', '/api/ads/saved', '/api/users/me/saved-ads'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
+      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images, a.images->>0 AS image_url,
               u.name AS seller_name, u.phone AS seller_phone
        FROM saved_ads s
        JOIN ads a ON s.ad_id = a.id
@@ -532,7 +608,7 @@ app.get(['/ads/:id', '/api/ads/:id'], optionalAuth, async (req, res) => {
     if (!Number.isInteger(adId)) return res.status(400).json({ error: 'Invalid ad ID' });
 
     const result = await pool.query(
-      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
+      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images, a.images->>0 AS image_url,
               u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
        FROM ads a LEFT JOIN users u ON a.user_id = u.id
        WHERE a.id = $1`,
@@ -565,16 +641,18 @@ app.post(['/ads/:id/save', '/api/ads/:id/save'], authenticateToken, async (req, 
 
 app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
   try {
-    const { title, description, price, category, location, condition, images, image_url } = req.body;
+    const { title, description, price, category, location, condition, images, image_url, image } = req.body;
     if (!title) return res.status(400).json({ error: 'Title is required' });
-    const imgArray = normalizeImages(images, image_url);
+    const imgArray = normalizeImages(images, image_url, image);
 
     const result = await pool.query(
       `INSERT INTO ads (user_id, title, description, price, category, location, condition, images)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) RETURNING *`,
       [req.user.id, title.trim(), description || '', Number(price) || 0, category || '', location || 'Addis Ababa', condition || 'Used', JSON.stringify(imgArray)]
     );
-    res.status(201).json(result.rows[0]);
+    const created = result.rows[0];
+    created.image_url = imgArray[0] || null;
+    res.status(201).json(created);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -586,6 +664,54 @@ app.post(['/ads/:id/repost', '/api/ads/:id/repost'], authenticateToken, async (r
       `UPDATE ads SET status = 'active', created_at = NOW(), updated_at = NOW()
        WHERE id = $1 AND user_id = $2 RETURNING *`,
       [req.params.id, req.user.id]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
+  try {
+    const { title, description, price, category, location, condition, status } = req.body;
+    const result = await pool.query(
+      `UPDATE ads SET
+         title = COALESCE($1, title),
+         description = COALESCE($2, description),
+         price = COALESCE($3, price),
+         category = COALESCE($4, category),
+         location = COALESCE($5, location),
+         condition = COALESCE($6, condition),
+         status = COALESCE($7, status),
+         created_at = CASE WHEN $7 = 'active' THEN NOW() ELSE created_at END,
+         updated_at = NOW()
+       WHERE id = $8 AND user_id = $9 RETURNING *`,
+      [title || null, description || null, price !== undefined ? Number(price) : null, category || null, location || null, condition || null, status || null, req.params.id, req.user.id]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
+  try {
+    const { title, description, price, category, location, condition, status } = req.body;
+    const result = await pool.query(
+      `UPDATE ads SET
+         title = COALESCE($1, title),
+         description = COALESCE($2, description),
+         price = COALESCE($3, price),
+         category = COALESCE($4, category),
+         location = COALESCE($5, location),
+         condition = COALESCE($6, condition),
+         status = COALESCE($7, status),
+         created_at = CASE WHEN $7 = 'active' THEN NOW() ELSE created_at END,
+         updated_at = NOW()
+       WHERE id = $8 AND user_id = $9 RETURNING *`,
+      [title || null, description || null, price !== undefined ? Number(price) : null, category || null, location || null, condition || null, status || null, req.params.id, req.user.id]
     );
     if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
     res.json(result.rows[0]);
@@ -631,9 +757,19 @@ app.get(['/conversations', '/api/conversations'], authenticateToken, async (req,
 
 app.post(['/conversations', '/api/conversations'], authenticateToken, async (req, res) => {
   try {
-    const { ad_id, seller_id } = req.body;
-    if (!ad_id || !seller_id) return res.status(400).json({ error: 'ad_id and seller_id are required' });
-    if (Number(seller_id) === Number(req.user.id)) {
+    const adId = Number(req.body.ad_id || req.body.advertisementId || req.body.advertisement_id);
+    if (!Number.isInteger(adId) || adId <= 0) {
+      return res.status(400).json({ error: 'Valid advertisementId is required' });
+    }
+
+    let sellerId = Number(req.body.seller_id || req.body.recipient_id || req.body.user_id);
+    if (!Number.isInteger(sellerId) || sellerId <= 0) {
+      const adRes = await pool.query(`SELECT user_id FROM ads WHERE id = $1`, [adId]);
+      if (!adRes.rows.length) return res.status(404).json({ error: 'Ad not found' });
+      sellerId = Number(adRes.rows[0].user_id);
+    }
+
+    if (sellerId === Number(req.user.id)) {
       return res.status(400).json({ error: 'Cannot message your own ad' });
     }
 
@@ -643,7 +779,7 @@ app.post(['/conversations', '/api/conversations'], authenticateToken, async (req
        ON CONFLICT (ad_id, buyer_id, seller_id)
        DO UPDATE SET updated_at = NOW()
        RETURNING *`,
-      [ad_id, req.user.id, seller_id]
+      [adId, req.user.id, sellerId]
     );
     res.status(201).json(created.rows[0]);
   } catch (err) {
@@ -668,8 +804,8 @@ app.get(['/conversations/:id/messages', '/api/conversations/:id/messages'], auth
 
 app.post(['/conversations/:id/messages', '/api/conversations/:id/messages'], authenticateToken, async (req, res) => {
   try {
-    const { content } = req.body;
-    if (!content) return res.status(400).json({ error: 'Message content required' });
+    const text = (req.body.content || req.body.body || req.body.message || '').trim();
+    if (!text) return res.status(400).json({ error: 'Message content required' });
 
     const convRes = await pool.query(
       `SELECT c.*, a.title AS ad_title, u.name AS sender_name
@@ -684,15 +820,15 @@ app.post(['/conversations/:id/messages', '/api/conversations/:id/messages'], aut
 
     const msgRes = await pool.query(
       `INSERT INTO messages (conversation_id, sender_id, content) VALUES ($1, $2, $3) RETURNING *`,
-      [req.params.id, req.user.id, content.trim()]
+      [req.params.id, req.user.id, text]
     );
-    await pool.query(`UPDATE conversations SET last_message = $1, updated_at = NOW() WHERE id = $2`, [content.trim(), req.params.id]);
+    await pool.query(`UPDATE conversations SET last_message = $1, updated_at = NOW() WHERE id = $2`, [text, req.params.id]);
 
     const recipientId = conv.buyer_id === req.user.id ? conv.seller_id : conv.buyer_id;
     await dispatchNotification({
       userIds: [recipientId],
       title: `New message from ${conv.sender_name || 'User'}`,
-      message: `${conv.ad_title ? `[${conv.ad_title}] ` : ''}${content.trim().slice(0, 100)}`,
+      message: `${conv.ad_title ? `[${conv.ad_title}] ` : ''}${text.slice(0, 100)}`,
       type: 'chat',
       referenceId: conv.id
     });
@@ -864,7 +1000,7 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
 // ==========================================
 async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Liyu Gebeya API v6.4 listening on 0.0.0.0:${PORT}`);
+    console.log(`Liyu Gebeya API v6.5 listening on 0.0.0.0:${PORT}`);
   });
 
   for (let attempt = 1; attempt <= 5; attempt++) {
