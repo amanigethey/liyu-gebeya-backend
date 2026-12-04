@@ -3,7 +3,14 @@ const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { Pool } = require('pg');
-const admin = require('firebase-admin');
+
+// Safe optional load for firebase-admin so missing package NEVER crashes startup
+let admin = null;
+try {
+  admin = require('firebase-admin');
+} catch (e) {
+  console.warn('firebase-admin package not installed yet; running with PostgreSQL notifications only.');
+}
 
 const app = express();
 app.use(cors());
@@ -13,7 +20,6 @@ const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'liyu-gebeya-secret-key-2026';
 const ADMIN_SECRET = process.env.ADMIN_SECRET || 'liyu-admin-secret-2026';
 
-// Initialize PostgreSQL Pool
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL && !process.env.DATABASE_URL.includes('localhost')
@@ -21,23 +27,21 @@ const pool = new Pool({
     : false
 });
 
-// Initialize Firebase Admin SDK safely
 let fcmEnabled = false;
-if (!admin.apps.length && process.env.FIREBASE_SERVICE_ACCOUNT) {
+if (admin && !admin.apps.length && process.env.FIREBASE_SERVICE_ACCOUNT) {
   try {
-    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
     admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount)
+      credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT))
     });
     fcmEnabled = true;
-    console.log('Firebase Admin FCM initialized');
+    console.log('Firebase Admin FCM initialized.');
   } catch (err) {
-    console.error('Firebase Admin init warning (in-app notifications still active):', err.message);
+    console.error('Firebase Admin init warning:', err.message);
   }
 }
 
 // ==========================================
-// DATABASE INITIALIZATION & MIGRATIONS
+// DATABASE INIT & AUTO-MIGRATION
 // ==========================================
 async function initDb() {
   const client = await pool.connect();
@@ -77,6 +81,14 @@ async function initDb() {
         views INTEGER DEFAULT 0,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS saved_ads (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        ad_id INTEGER REFERENCES ads(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE(user_id, ad_id)
       );
 
       CREATE TABLE IF NOT EXISTS conversations (
@@ -130,75 +142,58 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
-    console.log('Database tables and FCM columns verified.');
+    console.log('PostgreSQL schema verified.');
   } finally {
     client.release();
   }
 }
 
 // ==========================================
-// NOTIFICATION HELPER (DB + FIREBASE FCM)
+// NOTIFICATION DISPATCHER (DB + OPTIONAL FCM)
 // ==========================================
 async function dispatchNotification({ userIds = null, title, message, type = 'system', referenceId = '' }) {
-  // 1. Insert into PostgreSQL notifications table
   let targetRows = [];
   if (Array.isArray(userIds) && userIds.length > 0) {
     const res = await pool.query(
       `INSERT INTO notifications (user_id, title, message, type, reference_id)
-       SELECT u.id, $2, $3, $4, $5
-       FROM users u WHERE u.id = ANY($1::int[])
+       SELECT u.id, $2, $3, $4, $5 FROM users u WHERE u.id = ANY($1::int[])
        RETURNING user_id`,
       [userIds, title, message, type, String(referenceId)]
     );
     targetRows = res.rows;
   } else {
-    // Broadcast to all active (non-banned) users
     const res = await pool.query(
       `INSERT INTO notifications (user_id, title, message, type, reference_id)
-       SELECT id, $1, $2, $3, $4
-       FROM users WHERE is_banned = FALSE
+       SELECT id, $1, $2, $3, $4 FROM users WHERE is_banned = FALSE
        RETURNING user_id`,
       [title, message, type, String(referenceId)]
     );
     targetRows = res.rows;
   }
 
-  // 2. Fetch valid FCM tokens & send push notification
   let pushedCount = 0;
-  if (fcmEnabled && targetRows.length > 0) {
+  if (fcmEnabled && admin && targetRows.length > 0) {
     const ids = targetRows.map(r => r.user_id);
     const tokenRes = await pool.query(
       `SELECT DISTINCT fcm_token FROM users WHERE id = ANY($1::int[]) AND fcm_token IS NOT NULL AND fcm_token <> ''`,
       [ids]
     );
     const tokens = tokenRes.rows.map(r => r.fcm_token);
-
-    if (tokens.length > 0) {
-      // FCM multicast accepts up to 500 tokens per batch
-      for (let i = 0; i < tokens.length; i += 500) {
-        const batch = tokens.slice(i, i + 500);
-        const fcmRes = await admin.messaging().sendEachForMulticast({
-          tokens: batch,
-          notification: { title, body: message },
-          data: {
-            type: String(type),
-            reference_id: String(referenceId)
-          },
-          android: {
-            priority: 'high',
-            notification: { channelId: 'liyu_gebeya_default', sound: 'default' }
-          }
-        });
-        pushedCount += fcmRes.successCount;
-      }
+    for (let i = 0; i < tokens.length; i += 500) {
+      const batch = tokens.slice(i, i + 500);
+      const fcmRes = await admin.messaging().sendEachForMulticast({
+        tokens: batch,
+        notification: { title, body: message },
+        data: { type: String(type), reference_id: String(referenceId) }
+      });
+      pushedCount += fcmRes.successCount;
     }
   }
-
   return { stored: targetRows.length, pushed: pushedCount };
 }
 
 // ==========================================
-// MIDDLEWARES
+// AUTH MIDDLEWARES
 // ==========================================
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
@@ -212,6 +207,16 @@ function authenticateToken(req, res, next) {
   });
 }
 
+function optionalAuth(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) return next();
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (!err) req.user = user;
+    next();
+  });
+}
+
 function requireAdmin(req, res, next) {
   const secret = req.headers['x-admin-secret'];
   if (!secret || secret !== ADMIN_SECRET) {
@@ -221,21 +226,21 @@ function requireAdmin(req, res, next) {
 }
 
 // ==========================================
-// HEALTH & VERSION
+// HEALTH CHECK
 // ==========================================
-app.get(['/', '/api/health'], (req, res) => {
+app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.1-fcm-notifications',
+    version: 'v6.2-safe-boot',
     fcm_enabled: fcmEnabled
   });
 });
 
 // ==========================================
-// AUTHENTICATION & USER PROFILE
+// AUTHENTICATION
 // ==========================================
-app.post('/api/auth/register', async (req, res) => {
+app.post(['/auth/register', '/api/auth/register'], async (req, res) => {
   try {
     const { name, email, phone, password } = req.body;
     if (!name || (!email && !phone) || !password) {
@@ -257,13 +262,11 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post(['/auth/login', '/api/auth/login'], async (req, res) => {
   try {
     const { identifier, email, phone, password } = req.body;
     const loginId = (identifier || email || phone || '').trim();
-    if (!loginId || !password) {
-      return res.status(400).json({ error: 'Email/phone and password required' });
-    }
+    if (!loginId || !password) return res.status(400).json({ error: 'Email/phone and password required' });
 
     const result = await pool.query(
       `SELECT * FROM users WHERE LOWER(email) = LOWER($1) OR phone = $1 LIMIT 1`,
@@ -280,33 +283,23 @@ app.post('/api/auth/login', async (req, res) => {
     const token = jwt.sign({ id: user.id, email: user.email, phone: user.phone }, JWT_SECRET, { expiresIn: '30d' });
     res.json({
       token,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        avatar_url: user.avatar_url,
-        wallet_balance: user.wallet_balance
-      }
+      user: { id: user.id, name: user.name, email: user.email, phone: user.phone, avatar_url: user.avatar_url, wallet_balance: user.wallet_balance }
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/auth/google', async (req, res) => {
+app.post(['/auth/google', '/api/auth/google'], async (req, res) => {
   try {
     const { email, name, google_uid, avatar_url } = req.body;
     if (!email) return res.status(400).json({ error: 'Email required' });
 
     let result = await pool.query(`SELECT * FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1`, [email.trim()]);
     let user = result.rows[0];
-
     if (!user) {
       const insert = await pool.query(
-        `INSERT INTO users (name, email, google_uid, avatar_url)
-         VALUES ($1, $2, $3, $4)
-         RETURNING *`,
+        `INSERT INTO users (name, email, google_uid, avatar_url) VALUES ($1, $2, $3, $4) RETURNING *`,
         [name || email.split('@')[0], email.trim().toLowerCase(), google_uid || null, avatar_url || null]
       );
       user = insert.rows[0];
@@ -317,30 +310,22 @@ app.post('/api/auth/google', async (req, res) => {
     const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '30d' });
     res.json({
       token,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        avatar_url: user.avatar_url,
-        wallet_balance: user.wallet_balance
-      }
+      user: { id: user.id, name: user.name, email: user.email, phone: user.phone, avatar_url: user.avatar_url, wallet_balance: user.wallet_balance }
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.put('/api/users/profile', authenticateToken, async (req, res) => {
+// ==========================================
+// USERS, SAVED ADS & NOTIFICATIONS (MATCHES LOGS)
+// ==========================================
+app.put(['/users/profile', '/users/me', '/api/users/profile'], authenticateToken, async (req, res) => {
   try {
     const { name, phone, avatar_url } = req.body;
     const result = await pool.query(
-      `UPDATE users
-       SET name = COALESCE($1, name),
-           phone = COALESCE($2, phone),
-           avatar_url = COALESCE($3, avatar_url)
-       WHERE id = $4
-       RETURNING id, name, email, phone, avatar_url, wallet_balance`,
+      `UPDATE users SET name = COALESCE($1, name), phone = COALESCE($2, phone), avatar_url = COALESCE($3, avatar_url)
+       WHERE id = $4 RETURNING id, name, email, phone, avatar_url, wallet_balance`,
       [name || null, phone || null, avatar_url || null, req.user.id]
     );
     res.json({ user: result.rows[0] });
@@ -349,14 +334,10 @@ app.put('/api/users/profile', authenticateToken, async (req, res) => {
   }
 });
 
-// ==========================================
-// USER NOTIFICATIONS & FCM TOKEN ENDPOINTS
-// ==========================================
-app.post('/api/users/fcm-token', authenticateToken, async (req, res) => {
+app.post(['/users/fcm-token', '/users/me/fcm-token', '/api/users/fcm-token'], authenticateToken, async (req, res) => {
   try {
     const { fcm_token } = req.body;
-    if (!fcm_token) return res.status(400).json({ error: 'fcm_token is required' });
-
+    if (!fcm_token) return res.status(400).json({ error: 'fcm_token required' });
     await pool.query(`UPDATE users SET fcm_token = $1 WHERE id = $2`, [fcm_token, req.user.id]);
     res.json({ success: true });
   } catch (err) {
@@ -364,7 +345,25 @@ app.post('/api/users/fcm-token', authenticateToken, async (req, res) => {
   }
 });
 
-app.get('/api/notifications', authenticateToken, async (req, res) => {
+// GET /users/:id/ads (From runtime log screenshot!)
+app.get(['/users/:id/ads', '/api/users/:id/ads'], async (req, res) => {
+  try {
+    const userId = req.params.id === 'me' && req.user ? req.user.id : req.params.id;
+    const result = await pool.query(
+      `SELECT a.*, u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
+       FROM ads a JOIN users u ON a.user_id = u.id
+       WHERE a.user_id = $1 AND a.status <> 'deleted'
+       ORDER BY a.created_at DESC`,
+      [userId]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /users/me/notifications & /notifications (From runtime log screenshot!)
+app.get(['/users/me/notifications', '/notifications', '/api/notifications'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT * FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
@@ -376,19 +375,16 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
   }
 });
 
-app.patch('/api/notifications/:id/read', authenticateToken, async (req, res) => {
+app.patch(['/users/me/notifications/:id/read', '/notifications/:id/read', '/api/notifications/:id/read'], authenticateToken, async (req, res) => {
   try {
-    await pool.query(
-      `UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2`,
-      [req.params.id, req.user.id]
-    );
+    await pool.query(`UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/notifications/read-all', authenticateToken, async (req, res) => {
+app.post(['/users/me/notifications/read-all', '/notifications/read-all', '/api/notifications/read-all'], authenticateToken, async (req, res) => {
   try {
     await pool.query(`UPDATE notifications SET is_read = TRUE WHERE user_id = $1`, [req.user.id]);
     res.json({ success: true });
@@ -398,16 +394,16 @@ app.post('/api/notifications/read-all', authenticateToken, async (req, res) => {
 });
 
 // ==========================================
-// ADVERTISEMENTS CRUD
+// ADS CRUD & SAVE/FAVORITE (MATCHES LOGS)
 // ==========================================
-app.get('/api/ads', async (req, res) => {
+app.get(['/ads', '/api/ads'], optionalAuth, async (req, res) => {
   try {
     const { category, search, user_id } = req.query;
     const conditions = [`a.status = 'active'`];
     const params = [];
 
     if (user_id) {
-      conditions.length = 0; // Show all statuses for own ads
+      conditions.length = 0;
       params.push(user_id);
       conditions.push(`a.user_id = $${params.length}`);
     }
@@ -423,8 +419,7 @@ app.get('/api/ads', async (req, res) => {
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const result = await pool.query(
       `SELECT a.*, u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
-       FROM ads a
-       JOIN users u ON a.user_id = u.id
+       FROM ads a JOIN users u ON a.user_id = u.id
        ${whereClause}
        ORDER BY a.is_sponsored DESC, a.created_at DESC
        LIMIT 100`,
@@ -436,14 +431,15 @@ app.get('/api/ads', async (req, res) => {
   }
 });
 
-app.get('/api/ads/my', authenticateToken, async (req, res) => {
+app.get(['/ads/saved', '/users/me/saved-ads', '/api/ads/saved'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT a.*, u.name AS seller_name, u.phone AS seller_phone
-       FROM ads a
+       FROM saved_ads s
+       JOIN ads a ON s.ad_id = a.id
        JOIN users u ON a.user_id = u.id
-       WHERE a.user_id = $1 AND a.status <> 'deleted'
-       ORDER BY a.created_at DESC`,
+       WHERE s.user_id = $1
+       ORDER BY s.created_at DESC`,
       [req.user.id]
     );
     res.json(result.rows);
@@ -452,26 +448,35 @@ app.get('/api/ads/my', authenticateToken, async (req, res) => {
   }
 });
 
-app.post('/api/ads', authenticateToken, async (req, res) => {
+// POST /ads/:id/save (From runtime log screenshot!)
+app.post(['/ads/:id/save', '/api/ads/:id/save'], authenticateToken, async (req, res) => {
+  try {
+    const existing = await pool.query(
+      `SELECT id FROM saved_ads WHERE user_id = $1 AND ad_id = $2`,
+      [req.user.id, req.params.id]
+    );
+    if (existing.rows.length) {
+      await pool.query(`DELETE FROM saved_ads WHERE user_id = $1 AND ad_id = $2`, [req.user.id, req.params.id]);
+      return res.json({ saved: false, ad_id: Number(req.params.id) });
+    } else {
+      await pool.query(`INSERT INTO saved_ads (user_id, ad_id) VALUES ($1, $2)`, [req.user.id, req.params.id]);
+      return res.json({ saved: true, ad_id: Number(req.params.id) });
+    }
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
   try {
     const { title, description, price, category, location, condition, images } = req.body;
     if (!title) return res.status(400).json({ error: 'Title is required' });
-
     const imgArray = Array.isArray(images) ? images : [];
+
     const result = await pool.query(
       `INSERT INTO ads (user_id, title, description, price, category, location, condition, images)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
-       RETURNING *`,
-      [
-        req.user.id,
-        title.trim(),
-        description || '',
-        Number(price) || 0,
-        category || '',
-        location || 'Addis Ababa',
-        condition || 'Used',
-        JSON.stringify(imgArray)
-      ]
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) RETURNING *`,
+      [req.user.id, title.trim(), description || '', Number(price) || 0, category || '', location || 'Addis Ababa', condition || 'Used', JSON.stringify(imgArray)]
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
@@ -479,13 +484,11 @@ app.post('/api/ads', authenticateToken, async (req, res) => {
   }
 });
 
-app.post('/api/ads/:id/repost', authenticateToken, async (req, res) => {
+app.post(['/ads/:id/repost', '/api/ads/:id/repost'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
-      `UPDATE ads
-       SET status = 'active', created_at = NOW(), updated_at = NOW()
-       WHERE id = $1 AND user_id = $2
-       RETURNING *`,
+      `UPDATE ads SET status = 'active', created_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND user_id = $2 RETURNING *`,
       [req.params.id, req.user.id]
     );
     if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
@@ -495,12 +498,9 @@ app.post('/api/ads/:id/repost', authenticateToken, async (req, res) => {
   }
 });
 
-app.delete('/api/ads/:id', authenticateToken, async (req, res) => {
+app.delete(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
   try {
-    const result = await pool.query(
-      `DELETE FROM ads WHERE id = $1 AND user_id = $2 RETURNING id`,
-      [req.params.id, req.user.id]
-    );
+    const result = await pool.query(`DELETE FROM ads WHERE id = $1 AND user_id = $2 RETURNING id`, [req.params.id, req.user.id]);
     if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
     res.json({ success: true, id: req.params.id });
   } catch (err) {
@@ -509,9 +509,31 @@ app.delete('/api/ads/:id', authenticateToken, async (req, res) => {
 });
 
 // ==========================================
-// MESSAGING (AUTO-TRIGGERS PUSH NOTIFICATION)
+// CONVERSATIONS & MESSAGES (MATCHES LOGS)
 // ==========================================
-app.post('/api/conversations', authenticateToken, async (req, res) => {
+// GET /conversations (From runtime log screenshot!)
+app.get(['/conversations', '/api/conversations'], authenticateToken, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT c.*,
+              a.title AS ad_title, a.price AS ad_price, a.images AS ad_images,
+              b.name AS buyer_name, b.avatar_url AS buyer_avatar,
+              s.name AS seller_name, s.avatar_url AS seller_avatar
+       FROM conversations c
+       LEFT JOIN ads a ON c.ad_id = a.id
+       LEFT JOIN users b ON c.buyer_id = b.id
+       LEFT JOIN users s ON c.seller_id = s.id
+       WHERE c.buyer_id = $1 OR c.seller_id = $1
+       ORDER BY c.updated_at DESC`,
+      [req.user.id]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post(['/conversations', '/api/conversations'], authenticateToken, async (req, res) => {
   try {
     const { ad_id, seller_id } = req.body;
     const existing = await pool.query(
@@ -530,7 +552,22 @@ app.post('/api/conversations', authenticateToken, async (req, res) => {
   }
 });
 
-app.post('/api/conversations/:id/messages', authenticateToken, async (req, res) => {
+app.get(['/conversations/:id/messages', '/api/conversations/:id/messages'], authenticateToken, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT m.*, u.name AS sender_name
+       FROM messages m JOIN users u ON m.sender_id = u.id
+       WHERE m.conversation_id = $1
+       ORDER BY m.created_at ASC`,
+      [req.params.id]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post(['/conversations/:id/messages', '/api/conversations/:id/messages'], authenticateToken, async (req, res) => {
   try {
     const { content } = req.body;
     if (!content) return res.status(400).json({ error: 'Message content required' });
@@ -550,17 +587,12 @@ app.post('/api/conversations/:id/messages', authenticateToken, async (req, res) 
       `INSERT INTO messages (conversation_id, sender_id, content) VALUES ($1, $2, $3) RETURNING *`,
       [req.params.id, req.user.id, content.trim()]
     );
+    await pool.query(`UPDATE conversations SET last_message = $1, updated_at = NOW() WHERE id = $2`, [content.trim(), req.params.id]);
 
-    await pool.query(
-      `UPDATE conversations SET last_message = $1, updated_at = NOW() WHERE id = $2`,
-      [content.trim(), req.params.id]
-    );
-
-    // Notify the other participant via DB + FCM Push
     const recipientId = conv.buyer_id === req.user.id ? conv.seller_id : conv.buyer_id;
     await dispatchNotification({
       userIds: [recipientId],
-      title: `New message from ${conv.sender_name || 'Buyer'}`,
+      title: `New message from ${conv.sender_name || 'User'}`,
       message: `${conv.ad_title ? `[${conv.ad_title}] ` : ''}${content.trim().slice(0, 100)}`,
       type: 'chat',
       referenceId: conv.id
@@ -573,49 +605,30 @@ app.post('/api/conversations/:id/messages', authenticateToken, async (req, res) 
 });
 
 // ==========================================
-// REPORTS & 3-FLAG AUTO-QUARANTINE
+// REPORTS & ADMIN ROUTES
 // ==========================================
-app.post('/api/ads/:id/report', authenticateToken, async (req, res) => {
+app.post(['/ads/:id/report', '/api/ads/:id/report'], authenticateToken, async (req, res) => {
   try {
     const { reason } = req.body;
     await pool.query(
-      `INSERT INTO reports (ad_id, reporter_id, reason)
-       VALUES ($1, $2, $3)
+      `INSERT INTO reports (ad_id, reporter_id, reason) VALUES ($1, $2, $3)
        ON CONFLICT (ad_id, reporter_id) DO UPDATE SET reason = EXCLUDED.reason`,
       [req.params.id, req.user.id, reason || 'Suspicious listing']
     );
-
     const countRes = await pool.query(
       `SELECT COUNT(DISTINCT reporter_id)::int AS total FROM reports WHERE ad_id = $1 AND status = 'pending'`,
       [req.params.id]
     );
-
     if (countRes.rows[0].total >= 3) {
-      const adRes = await pool.query(
-        `UPDATE ads SET status = 'under_review' WHERE id = $1 RETURNING user_id, title`,
-        [req.params.id]
-      );
-      if (adRes.rows.length) {
-        await dispatchNotification({
-          userIds: [adRes.rows[0].user_id],
-          title: 'Listing Under Review',
-          message: `Your ad "${adRes.rows[0].title}" received multiple reports and is under review.`,
-          type: 'moderation',
-          referenceId: req.params.id
-        });
-      }
+      await pool.query(`UPDATE ads SET status = 'under_review' WHERE id = $1`, [req.params.id]);
     }
-
     res.json({ success: true, total_reports: countRes.rows[0].total });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// ==========================================
-// ADMIN DASHBOARD & NOTIFICATION ENDPOINTS
-// ==========================================
-app.get('/api/admin/overview', requireAdmin, async (req, res) => {
+app.get(['/admin/overview', '/api/admin/overview'], requireAdmin, async (req, res) => {
   try {
     const [ads, users, reports, wallet] = await Promise.all([
       pool.query(`SELECT a.*, u.name AS seller_name, u.phone AS seller_phone FROM ads a JOIN users u ON a.user_id = u.id ORDER BY a.created_at DESC LIMIT 200`),
@@ -623,36 +636,20 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
       pool.query(`SELECT r.*, a.title AS ad_title, u.name AS reporter_name FROM reports r LEFT JOIN ads a ON r.ad_id = a.id LEFT JOIN users u ON r.reporter_id = u.id ORDER BY r.created_at DESC LIMIT 100`),
       pool.query(`SELECT * FROM wallet_transactions ORDER BY created_at DESC LIMIT 100`)
     ]);
-
-    res.json({
-      ads: ads.rows,
-      users: users.rows,
-      reports: reports.rows,
-      transactions: wallet.rows,
-      fcm_enabled: fcmEnabled
-    });
+    res.json({ ads: ads.rows, users: users.rows, reports: reports.rows, transactions: wallet.rows, fcm_enabled: fcmEnabled });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// Send Push + In-App Notification from Admin Dashboard
-app.post('/api/admin/notifications', requireAdmin, async (req, res) => {
+app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, async (req, res) => {
   try {
     const { user_id, title, body, message, type = 'announcement', reference_id = '' } = req.body;
     const finalBody = body || message;
-    if (!title || !finalBody) {
-      return res.status(400).json({ error: 'title and body are required' });
-    }
+    if (!title || !finalBody) return res.status(400).json({ error: 'title and body are required' });
 
     const userIds = user_id ? [Number(user_id)] : null;
-    const stats = await dispatchNotification({
-      userIds,
-      title: title.trim(),
-      message: finalBody.trim(),
-      type,
-      referenceId: reference_id
-    });
+    const stats = await dispatchNotification({ userIds, title: title.trim(), message: finalBody.trim(), type, referenceId: reference_id });
 
     res.json({
       success: true,
@@ -666,21 +663,9 @@ app.post('/api/admin/notifications', requireAdmin, async (req, res) => {
   }
 });
 
-// Admin Cascade Delete Ad
-app.delete('/api/admin/ads/:id', requireAdmin, async (req, res) => {
+app.delete(['/admin/ads/:id', '/api/admin/ads/:id'], requireAdmin, async (req, res) => {
   try {
-    const adRes = await pool.query(`SELECT user_id, title FROM ads WHERE id = $1`, [req.params.id]);
     await pool.query(`DELETE FROM ads WHERE id = $1`, [req.params.id]);
-
-    if (adRes.rows.length) {
-      await dispatchNotification({
-        userIds: [adRes.rows[0].user_id],
-        title: 'Listing Removed by Admin',
-        message: `Your ad "${adRes.rows[0].title}" was removed for policy compliance.`,
-        type: 'moderation',
-        referenceId: req.params.id
-      });
-    }
     res.json({ success: true, deleted_id: req.params.id });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -692,8 +677,8 @@ app.delete('/api/admin/ads/:id', requireAdmin, async (req, res) => {
 // ==========================================
 initDb()
   .then(() => {
-    app.listen(PORT, () => {
-      console.log(`Liyu Gebeya API v6.1 running on port ${PORT}`);
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Liyu Gebeya API v6.2 listening on 0.0.0.0:${PORT}`);
     });
   })
   .catch(err => {
