@@ -41,7 +41,7 @@ if (admin && !admin.apps.length && process.env.FIREBASE_SERVICE_ACCOUNT) {
 }
 
 // ==========================================
-// DATABASE INITIALIZATION & AUTO-MIGRATION
+// DATABASE INITIALIZATION & FULL AUTO-MIGRATION
 // ==========================================
 async function initDb() {
   const client = await pool.connect();
@@ -61,6 +61,10 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS google_uid TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance NUMERIC(12,2) DEFAULT 0;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN DEFAULT FALSE;
@@ -84,11 +88,17 @@ async function initDb() {
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
 
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS description TEXT;
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS category TEXT DEFAULT '';
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS location TEXT DEFAULT 'Addis Ababa';
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS condition TEXT DEFAULT 'Used';
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS images JSONB DEFAULT '[]'::jsonb;
       ALTER TABLE ads ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active';
       ALTER TABLE ads ADD COLUMN IF NOT EXISTS is_sponsored BOOLEAN DEFAULT FALSE;
       ALTER TABLE ads ADD COLUMN IF NOT EXISTS sponsored_until TIMESTAMPTZ;
       ALTER TABLE ads ADD COLUMN IF NOT EXISTS views INTEGER DEFAULT 0;
       ALTER TABLE ads ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+      ALTER TABLE ads ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
 
       CREATE TABLE IF NOT EXISTS saved_ads (
         id SERIAL PRIMARY KEY,
@@ -107,6 +117,9 @@ async function initDb() {
         updated_at TIMESTAMPTZ DEFAULT NOW(),
         UNIQUE(ad_id, buyer_id, seller_id)
       );
+
+      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_message TEXT;
+      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
 
       CREATE TABLE IF NOT EXISTS messages (
         id SERIAL PRIMARY KEY,
@@ -127,6 +140,8 @@ async function initDb() {
         UNIQUE(ad_id, reporter_id)
       );
 
+      ALTER TABLE reports ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'pending';
+
       CREATE TABLE IF NOT EXISTS notifications (
         id SERIAL PRIMARY KEY,
         user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
@@ -137,6 +152,10 @@ async function initDb() {
         is_read BOOLEAN DEFAULT FALSE,
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
+
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS type TEXT DEFAULT 'system';
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS reference_id TEXT;
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE;
 
       CREATE TABLE IF NOT EXISTS wallet_transactions (
         id SERIAL PRIMARY KEY,
@@ -149,6 +168,11 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
     `);
+
+    // Safely drop legacy NOT NULL constraints on email/password_hash if they exist
+    await client.query(`ALTER TABLE users ALTER COLUMN email DROP NOT NULL`).catch(() => {});
+    await client.query(`ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL`).catch(() => {});
+
     console.log('PostgreSQL tables and columns verified.');
   } finally {
     client.release();
@@ -156,8 +180,24 @@ async function initDb() {
 }
 
 // ==========================================
-// HELPERS: NOTIFICATIONS & CASCADE DELETE
+// HELPERS: NOTIFICATIONS, IMAGES & CASCADE DELETE
 // ==========================================
+function normalizeImages(images, imageUrl) {
+  if (Array.isArray(images)) return images.filter(Boolean);
+  if (typeof images === 'string' && images.trim()) {
+    try {
+      const parsed = JSON.parse(images);
+      if (Array.isArray(parsed)) return parsed.filter(Boolean);
+    } catch (_) {
+      return [images.trim()];
+    }
+  }
+  if (typeof imageUrl === 'string' && imageUrl.trim()) {
+    return [imageUrl.trim()];
+  }
+  return [];
+}
+
 async function dispatchNotification({ userIds = null, title, message, type = 'system', referenceId = '' }) {
   let targetRows = [];
   if (Array.isArray(userIds) && userIds.length > 0) {
@@ -262,7 +302,7 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.3-resilient-admin',
+    version: 'v6.4-fixed',
     fcm_enabled: fcmEnabled
   });
 });
@@ -377,9 +417,17 @@ app.post(['/users/fcm-token', '/users/me/fcm-token', '/api/users/fcm-token'], au
 
 app.get(['/users/:id/ads', '/api/users/:id/ads'], optionalAuth, async (req, res) => {
   try {
-    const userId = req.params.id === 'me' && req.user ? req.user.id : req.params.id;
+    if (req.params.id === 'me' && !req.user) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    const userId = req.params.id === 'me' ? req.user.id : Number(req.params.id);
+    if (!Number.isInteger(userId)) {
+      return res.status(400).json({ error: 'Invalid user ID' });
+    }
+
     const result = await pool.query(
-      `SELECT a.*, u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
+      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
+              u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
        FROM ads a LEFT JOIN users u ON a.user_id = u.id
        WHERE a.user_id = $1 AND COALESCE(a.status, 'active') <> 'deleted'
        ORDER BY a.id DESC`,
@@ -446,7 +494,8 @@ app.get(['/ads', '/api/ads'], optionalAuth, async (req, res) => {
 
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const result = await pool.query(
-      `SELECT a.*, u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
+      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
+              u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
        FROM ads a LEFT JOIN users u ON a.user_id = u.id
        ${whereClause}
        ORDER BY COALESCE(a.is_sponsored, FALSE) DESC, a.id DESC
@@ -462,7 +511,8 @@ app.get(['/ads', '/api/ads'], optionalAuth, async (req, res) => {
 app.get(['/ads/saved', '/users/me/saved-ads', '/api/ads/saved'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT a.*, u.name AS seller_name, u.phone AS seller_phone
+      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
+              u.name AS seller_name, u.phone AS seller_phone
        FROM saved_ads s
        JOIN ads a ON s.ad_id = a.id
        LEFT JOIN users u ON a.user_id = u.id
@@ -471,6 +521,25 @@ app.get(['/ads/saved', '/users/me/saved-ads', '/api/ads/saved'], authenticateTok
       [req.user.id]
     );
     res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get(['/ads/:id', '/api/ads/:id'], optionalAuth, async (req, res) => {
+  try {
+    const adId = Number(req.params.id);
+    if (!Number.isInteger(adId)) return res.status(400).json({ error: 'Invalid ad ID' });
+
+    const result = await pool.query(
+      `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
+              u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
+       FROM ads a LEFT JOIN users u ON a.user_id = u.id
+       WHERE a.id = $1`,
+      [adId]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
+    res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -496,9 +565,9 @@ app.post(['/ads/:id/save', '/api/ads/:id/save'], authenticateToken, async (req, 
 
 app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
   try {
-    const { title, description, price, category, location, condition, images } = req.body;
+    const { title, description, price, category, location, condition, images, image_url } = req.body;
     if (!title) return res.status(400).json({ error: 'Title is required' });
-    const imgArray = Array.isArray(images) ? images : [];
+    const imgArray = normalizeImages(images, image_url);
 
     const result = await pool.query(
       `INSERT INTO ads (user_id, title, description, price, category, location, condition, images)
@@ -543,7 +612,7 @@ app.get(['/conversations', '/api/conversations'], authenticateToken, async (req,
   try {
     const result = await pool.query(
       `SELECT c.*,
-              a.title AS ad_title, a.price AS ad_price, a.images AS ad_images,
+              a.title AS ad_title, a.price AS ad_price, COALESCE(a.images, '[]'::jsonb) AS ad_images,
               b.name AS buyer_name, b.avatar_url AS buyer_avatar,
               s.name AS seller_name, s.avatar_url AS seller_avatar
        FROM conversations c
@@ -563,14 +632,17 @@ app.get(['/conversations', '/api/conversations'], authenticateToken, async (req,
 app.post(['/conversations', '/api/conversations'], authenticateToken, async (req, res) => {
   try {
     const { ad_id, seller_id } = req.body;
-    const existing = await pool.query(
-      `SELECT * FROM conversations WHERE ad_id = $1 AND buyer_id = $2 AND seller_id = $3`,
-      [ad_id, req.user.id, seller_id]
-    );
-    if (existing.rows.length) return res.json(existing.rows[0]);
+    if (!ad_id || !seller_id) return res.status(400).json({ error: 'ad_id and seller_id are required' });
+    if (Number(seller_id) === Number(req.user.id)) {
+      return res.status(400).json({ error: 'Cannot message your own ad' });
+    }
 
     const created = await pool.query(
-      `INSERT INTO conversations (ad_id, buyer_id, seller_id) VALUES ($1, $2, $3) RETURNING *`,
+      `INSERT INTO conversations (ad_id, buyer_id, seller_id)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (ad_id, buyer_id, seller_id)
+       DO UPDATE SET updated_at = NOW()
+       RETURNING *`,
       [ad_id, req.user.id, seller_id]
     );
     res.status(201).json(created.rows[0]);
@@ -684,7 +756,8 @@ app.get(['/admin/overview', '/api/admin/overview'], requireAdmin, async (req, re
 
     const [ads, users, reports, transactions] = await Promise.all([
       safeQuery(`
-        SELECT a.*, u.name AS seller_name, u.phone AS seller_phone
+        SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
+               u.name AS seller_name, u.phone AS seller_phone
         FROM ads a
         LEFT JOIN users u ON a.user_id = u.id
         ORDER BY a.id DESC LIMIT 200
@@ -787,15 +860,22 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
 });
 
 // ==========================================
-// START SERVER
+// START SERVER WITH DB RETRY
 // ==========================================
-initDb()
-  .then(() => {
-    app.listen(PORT, '0.0.0.0', () => {
-      console.log(`Liyu Gebeya API v6.3 listening on 0.0.0.0:${PORT}`);
-    });
-  })
-  .catch(err => {
-    console.error('Database startup error:', err);
-    process.exit(1);
+async function startServer() {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Liyu Gebeya API v6.4 listening on 0.0.0.0:${PORT}`);
   });
+
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      await initDb();
+      return;
+    } catch (err) {
+      console.error(`Database init attempt ${attempt}/5 failed:`, err.message);
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
+}
+
+startServer();
