@@ -40,6 +40,15 @@ if (admin && !admin.apps.length && process.env.FIREBASE_SERVICE_ACCOUNT) {
   }
 }
 
+// Reusable SQL expression so seller_name and user_name are never blank
+const SELLER_NAME_SQL = `
+  COALESCE(
+    NULLIF(TRIM(u.name), ''),
+    NULLIF(SPLIT_PART(u.email, '@', 1), ''),
+    CASE WHEN u.phone IS NOT NULL AND LENGTH(u.phone) >= 4 THEN 'User ' || RIGHT(u.phone, 4) ELSE 'Liyu Seller' END
+  )
+`;
+
 // ==========================================
 // DATABASE INITIALIZATION & ISOLATED MIGRATIONS
 // ==========================================
@@ -70,6 +79,12 @@ async function initDb() {
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`,
     `ALTER TABLE users ALTER COLUMN email DROP NOT NULL`,
     `ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL`,
+    `UPDATE users
+     SET name = COALESCE(
+       NULLIF(SPLIT_PART(email, '@', 1), ''),
+       CASE WHEN phone IS NOT NULL AND LENGTH(phone) >= 4 THEN 'User ' || RIGHT(phone, 4) ELSE 'Liyu Seller' END
+     )
+     WHERE name IS NULL OR TRIM(name) = ''`,
 
     // Ads
     `CREATE TABLE IF NOT EXISTS ads (
@@ -347,7 +362,7 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.11-unread-popup-ready',
+    version: 'v6.12-seller-name-fixed',
     fcm_enabled: fcmEnabled
   });
 });
@@ -529,7 +544,9 @@ app.get(['/users/:id/ads', '/api/users/:id/ads'], optionalAuth, async (req, res)
 
     const result = await pool.query(
       `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images, a.images->>0 AS image_url,
-              u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
+              ${SELLER_NAME_SQL} AS seller_name,
+              ${SELLER_NAME_SQL} AS user_name,
+              u.phone AS seller_phone, u.avatar_url AS seller_avatar
        FROM ads a LEFT JOIN users u ON a.user_id = u.id
        WHERE a.user_id = $1 AND COALESCE(a.status, 'active') <> 'deleted'
        ORDER BY a.id DESC`,
@@ -602,7 +619,9 @@ app.get(['/ads', '/api/ads'], optionalAuth, async (req, res) => {
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const result = await pool.query(
       `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images, a.images->>0 AS image_url,
-              u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
+              ${SELLER_NAME_SQL} AS seller_name,
+              ${SELLER_NAME_SQL} AS user_name,
+              u.phone AS seller_phone, u.avatar_url AS seller_avatar
        FROM ads a LEFT JOIN users u ON a.user_id = u.id
        ${whereClause}
        ORDER BY COALESCE(a.is_sponsored, FALSE) DESC, a.id DESC
@@ -619,7 +638,9 @@ app.get(['/ads/saved', '/users/me/saved-ads', '/api/ads/saved', '/api/users/me/s
   try {
     const result = await pool.query(
       `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images, a.images->>0 AS image_url,
-              u.name AS seller_name, u.phone AS seller_phone
+              ${SELLER_NAME_SQL} AS seller_name,
+              ${SELLER_NAME_SQL} AS user_name,
+              u.phone AS seller_phone
        FROM saved_ads s
        JOIN ads a ON s.ad_id = a.id
        LEFT JOIN users u ON a.user_id = u.id
@@ -640,7 +661,9 @@ app.get(['/ads/:id', '/api/ads/:id'], optionalAuth, async (req, res) => {
 
     const result = await pool.query(
       `SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images, a.images->>0 AS image_url,
-              u.name AS seller_name, u.phone AS seller_phone, u.avatar_url AS seller_avatar
+              ${SELLER_NAME_SQL} AS seller_name,
+              ${SELLER_NAME_SQL} AS user_name,
+              u.phone AS seller_phone, u.avatar_url AS seller_avatar
        FROM ads a LEFT JOIN users u ON a.user_id = u.id
        WHERE a.id = $1`,
       [adId]
@@ -876,7 +899,6 @@ app.get(['/conversations/:id/messages', '/api/conversations/:id/messages'], auth
       [req.params.id]
     );
 
-    // Mark incoming messages from the other user as read after returning their unread state
     await pool.query(
       `UPDATE messages SET is_read = TRUE
        WHERE conversation_id = $1 AND sender_id <> $2 AND COALESCE(is_read, FALSE) = FALSE`,
@@ -1008,7 +1030,7 @@ app.get(['/admin/overview', '/api/admin/overview'], requireAdmin, async (req, re
     const [ads, users, reports, transactions] = await Promise.all([
       safeQuery(`
         SELECT a.*, COALESCE(a.images, '[]'::jsonb) AS images,
-               u.name AS seller_name, u.phone AS seller_phone
+               ${SELLER_NAME_SQL} AS seller_name, u.phone AS seller_phone
         FROM ads a
         LEFT JOIN users u ON a.user_id = u.id
         ORDER BY a.id DESC LIMIT 200
@@ -1115,7 +1137,7 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
 // ==========================================
 async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Liyu Gebeya API v6.11 listening on 0.0.0.0:${PORT}`);
+    console.log(`Liyu Gebeya API v6.12 listening on 0.0.0.0:${PORT}`);
   });
 
   for (let attempt = 1; attempt <= 5; attempt++) {
