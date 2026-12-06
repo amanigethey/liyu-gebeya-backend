@@ -127,20 +127,26 @@ async function initDb() {
     `ALTER TABLE conversations ALTER COLUMN advertisement_id DROP NOT NULL`,
     `UPDATE conversations SET ad_id = advertisement_id WHERE ad_id IS NULL`,
 
-    // Messages
+    // Messages (sync content & body columns and relax legacy NOT NULL constraints)
     `CREATE TABLE IF NOT EXISTS messages (
       id SERIAL PRIMARY KEY,
       conversation_id INTEGER,
       sender_id INTEGER,
-      content TEXT NOT NULL,
+      content TEXT,
+      body TEXT,
       is_read BOOLEAN DEFAULT FALSE,
       created_at TIMESTAMPTZ DEFAULT NOW()
     )`,
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS conversation_id INTEGER`,
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_id INTEGER`,
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS content TEXT`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS body TEXT`,
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE`,
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`,
+    `ALTER TABLE messages ALTER COLUMN body DROP NOT NULL`,
+    `ALTER TABLE messages ALTER COLUMN content DROP NOT NULL`,
+    `UPDATE messages SET content = body WHERE content IS NULL AND body IS NOT NULL`,
+    `UPDATE messages SET body = content WHERE body IS NULL AND content IS NOT NULL`,
 
     // Reports (add missing columns & relax legacy NOT NULL constraints)
     `CREATE TABLE IF NOT EXISTS reports (
@@ -334,7 +340,7 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.8-all-features-fixed',
+    version: 'v6.9-all-features-fixed',
     fcm_enabled: fcmEnabled
   });
 });
@@ -834,7 +840,10 @@ app.post(['/conversations', '/api/conversations'], authenticateToken, async (req
 app.get(['/conversations/:id/messages', '/api/conversations/:id/messages'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT m.*, u.name AS sender_name
+      `SELECT m.*,
+              COALESCE(m.content, m.body, '') AS content,
+              COALESCE(m.body, m.content, '') AS body,
+              u.name AS sender_name
        FROM messages m LEFT JOIN users u ON m.sender_id = u.id
        WHERE m.conversation_id = $1
        ORDER BY m.id ASC`,
@@ -863,7 +872,9 @@ app.post(['/conversations/:id/messages', '/api/conversations/:id/messages'], aut
     if (!conv) return res.status(404).json({ error: 'Conversation not found' });
 
     const msgRes = await pool.query(
-      `INSERT INTO messages (conversation_id, sender_id, content) VALUES ($1, $2, $3) RETURNING *`,
+      `INSERT INTO messages (conversation_id, sender_id, content, body)
+       VALUES ($1, $2, $3, $3)
+       RETURNING *, COALESCE(content, body) AS content`,
       [req.params.id, req.user.id, text]
     );
     await pool.query(`UPDATE conversations SET last_message = $1, updated_at = NOW() WHERE id = $2`, [text, req.params.id]);
@@ -1057,7 +1068,7 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
 // ==========================================
 async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Liyu Gebeya API v6.8 listening on 0.0.0.0:${PORT}`);
+    console.log(`Liyu Gebeya API v6.9 listening on 0.0.0.0:${PORT}`);
   });
 
   for (let attempt = 1; attempt <= 5; attempt++) {
