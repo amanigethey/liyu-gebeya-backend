@@ -166,20 +166,27 @@ async function initDb() {
     `ALTER TABLE reports ALTER COLUMN reported_by DROP NOT NULL`,
     `UPDATE reports SET ad_id = advertisement_id WHERE ad_id IS NULL`,
 
-    // Notifications
+    // Notifications (sync message & body columns and relax legacy NOT NULL constraints)
     `CREATE TABLE IF NOT EXISTS notifications (
       id SERIAL PRIMARY KEY,
       user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
-      message TEXT NOT NULL,
+      message TEXT,
+      body TEXT,
       type TEXT DEFAULT 'system',
       reference_id TEXT,
       is_read BOOLEAN DEFAULT FALSE,
       created_at TIMESTAMPTZ DEFAULT NOW()
     )`,
+    `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS message TEXT`,
+    `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS body TEXT`,
     `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS type TEXT DEFAULT 'system'`,
     `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS reference_id TEXT`,
     `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE`,
+    `ALTER TABLE notifications ALTER COLUMN body DROP NOT NULL`,
+    `ALTER TABLE notifications ALTER COLUMN message DROP NOT NULL`,
+    `UPDATE notifications SET message = body WHERE message IS NULL AND body IS NOT NULL`,
+    `UPDATE notifications SET body = message WHERE body IS NULL AND message IS NOT NULL`,
 
     // Wallet Transactions
     `CREATE TABLE IF NOT EXISTS wallet_transactions (
@@ -237,16 +244,16 @@ async function dispatchNotification({ userIds = null, title, message, type = 'sy
   let targetRows = [];
   if (Array.isArray(userIds) && userIds.length > 0) {
     const res = await pool.query(
-      `INSERT INTO notifications (user_id, title, message, type, reference_id)
-       SELECT u.id, $2, $3, $4, $5 FROM users u WHERE u.id = ANY($1::int[])
+      `INSERT INTO notifications (user_id, title, message, body, type, reference_id)
+       SELECT u.id, $2, $3, $3, $4, $5 FROM users u WHERE u.id = ANY($1::int[])
        RETURNING user_id`,
       [userIds, title, message, type, String(referenceId)]
     );
     targetRows = res.rows;
   } else {
     const res = await pool.query(
-      `INSERT INTO notifications (user_id, title, message, type, reference_id)
-       SELECT id, $1, $2, $3, $4 FROM users WHERE COALESCE(is_banned, FALSE) = FALSE
+      `INSERT INTO notifications (user_id, title, message, body, type, reference_id)
+       SELECT id, $1, $2, $2, $3, $4 FROM users WHERE COALESCE(is_banned, FALSE) = FALSE
        RETURNING user_id`,
       [title, message, type, String(referenceId)]
     );
@@ -340,7 +347,7 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.9-all-features-fixed',
+    version: 'v6.10-notifications-fixed',
     fcm_enabled: fcmEnabled
   });
 });
@@ -537,7 +544,12 @@ app.get(['/users/:id/ads', '/api/users/:id/ads'], optionalAuth, async (req, res)
 app.get(['/users/me/notifications', '/notifications', '/api/notifications', '/api/users/me/notifications'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT * FROM notifications WHERE user_id = $1 ORDER BY id DESC LIMIT 50`,
+      `SELECT *,
+              COALESCE(message, body, '') AS message,
+              COALESCE(body, message, '') AS body
+       FROM notifications
+       WHERE user_id = $1
+       ORDER BY id DESC LIMIT 50`,
       [req.user.id]
     );
     res.json(result.rows);
@@ -1068,7 +1080,7 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
 // ==========================================
 async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Liyu Gebeya API v6.9 listening on 0.0.0.0:${PORT}`);
+    console.log(`Liyu Gebeya API v6.10 listening on 0.0.0.0:${PORT}`);
   });
 
   for (let attempt = 1; attempt <= 5; attempt++) {
