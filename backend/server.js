@@ -110,7 +110,7 @@ async function initDb() {
       UNIQUE(user_id, ad_id)
     )`,
 
-    // Conversations (add missing columns & relax legacy NOT NULL constraints)
+    // Conversations
     `CREATE TABLE IF NOT EXISTS conversations (
       id SERIAL PRIMARY KEY,
       ad_id INTEGER,
@@ -127,7 +127,7 @@ async function initDb() {
     `ALTER TABLE conversations ALTER COLUMN advertisement_id DROP NOT NULL`,
     `UPDATE conversations SET ad_id = advertisement_id WHERE ad_id IS NULL`,
 
-    // Messages (sync content & body columns and relax legacy NOT NULL constraints)
+    // Messages
     `CREATE TABLE IF NOT EXISTS messages (
       id SERIAL PRIMARY KEY,
       conversation_id INTEGER,
@@ -148,7 +148,7 @@ async function initDb() {
     `UPDATE messages SET content = body WHERE content IS NULL AND body IS NOT NULL`,
     `UPDATE messages SET body = content WHERE body IS NULL AND content IS NOT NULL`,
 
-    // Reports (add missing columns & relax legacy NOT NULL constraints)
+    // Reports
     `CREATE TABLE IF NOT EXISTS reports (
       id SERIAL PRIMARY KEY,
       ad_id INTEGER,
@@ -166,7 +166,7 @@ async function initDb() {
     `ALTER TABLE reports ALTER COLUMN reported_by DROP NOT NULL`,
     `UPDATE reports SET ad_id = advertisement_id WHERE ad_id IS NULL`,
 
-    // Notifications (sync message & body columns and relax legacy NOT NULL constraints)
+    // Notifications
     `CREATE TABLE IF NOT EXISTS notifications (
       id SERIAL PRIMARY KEY,
       user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
@@ -276,7 +276,7 @@ async function dispatchNotification({ userIds = null, title, message, type = 'sy
         data: { type: String(type), reference_id: String(referenceId) },
         android: {
           priority: 'high',
-          notification: { channelId: 'liyu_gebeya_default', sound: 'default' }
+          notification: { channelId: 'liyu_gebeya_chat_popup', sound: 'default' }
         }
       });
       pushedCount += fcmRes.successCount;
@@ -347,7 +347,7 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.10-notifications-fixed',
+    version: 'v6.11-unread-popup-ready',
     fcm_enabled: fcmEnabled
   });
 });
@@ -783,7 +783,7 @@ app.delete(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => 
 });
 
 // ==========================================
-// CONVERSATIONS & MESSAGES
+// CONVERSATIONS & MESSAGES (WITH UNREAD COUNTS)
 // ==========================================
 app.get(['/conversations', '/api/conversations'], authenticateToken, async (req, res) => {
   try {
@@ -791,7 +791,21 @@ app.get(['/conversations', '/api/conversations'], authenticateToken, async (req,
       `SELECT c.*,
               a.title AS ad_title, a.price AS ad_price, COALESCE(a.images, '[]'::jsonb) AS ad_images,
               b.name AS buyer_name, b.avatar_url AS buyer_avatar,
-              s.name AS seller_name, s.avatar_url AS seller_avatar
+              s.name AS seller_name, s.avatar_url AS seller_avatar,
+              COALESCE((
+                SELECT COUNT(*)::int
+                FROM messages m
+                WHERE m.conversation_id = c.id
+                  AND m.sender_id <> $1
+                  AND COALESCE(m.is_read, FALSE) = FALSE
+              ), 0) AS unread_count,
+              EXISTS(
+                SELECT 1
+                FROM messages m
+                WHERE m.conversation_id = c.id
+                  AND m.sender_id <> $1
+                  AND COALESCE(m.is_read, FALSE) = FALSE
+              ) AS has_unread
        FROM conversations c
        LEFT JOIN ads a ON c.ad_id = a.id
        LEFT JOIN users b ON c.buyer_id = b.id
@@ -861,7 +875,28 @@ app.get(['/conversations/:id/messages', '/api/conversations/:id/messages'], auth
        ORDER BY m.id ASC`,
       [req.params.id]
     );
+
+    // Mark incoming messages from the other user as read after returning their unread state
+    await pool.query(
+      `UPDATE messages SET is_read = TRUE
+       WHERE conversation_id = $1 AND sender_id <> $2 AND COALESCE(is_read, FALSE) = FALSE`,
+      [req.params.id, req.user.id]
+    );
+
     res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post(['/conversations/:id/read', '/api/conversations/:id/read'], authenticateToken, async (req, res) => {
+  try {
+    await pool.query(
+      `UPDATE messages SET is_read = TRUE
+       WHERE conversation_id = $1 AND sender_id <> $2`,
+      [req.params.id, req.user.id]
+    );
+    res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -884,8 +919,8 @@ app.post(['/conversations/:id/messages', '/api/conversations/:id/messages'], aut
     if (!conv) return res.status(404).json({ error: 'Conversation not found' });
 
     const msgRes = await pool.query(
-      `INSERT INTO messages (conversation_id, sender_id, content, body)
-       VALUES ($1, $2, $3, $3)
+      `INSERT INTO messages (conversation_id, sender_id, content, body, is_read)
+       VALUES ($1, $2, $3, $3, FALSE)
        RETURNING *, COALESCE(content, body) AS content`,
       [req.params.id, req.user.id, text]
     );
@@ -1080,7 +1115,7 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
 // ==========================================
 async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Liyu Gebeya API v6.10 listening on 0.0.0.0:${PORT}`);
+    console.log(`Liyu Gebeya API v6.11 listening on 0.0.0.0:${PORT}`);
   });
 
   for (let attempt = 1; attempt <= 5; attempt++) {
