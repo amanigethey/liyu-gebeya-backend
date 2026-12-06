@@ -128,7 +128,6 @@ async function initDb() {
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
 
-      -- Safe migrations for older conversations tables missing ad_id / buyer_id / seller_id
       ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ad_id INTEGER;
       ALTER TABLE conversations ADD COLUMN IF NOT EXISTS buyer_id INTEGER;
       ALTER TABLE conversations ADD COLUMN IF NOT EXISTS seller_id INTEGER;
@@ -277,7 +276,6 @@ async function dispatchNotification({ userIds = null, title, message, type = 'sy
   return { stored: targetRows.length, pushed: pushedCount };
 }
 
-// Fixed: Runs child cleanups outside a brittle transaction so optional/legacy columns never abort the ad deletion
 async function deleteAdCascade(adId) {
   const numericId = Number(adId);
   const cleanupSteps = [
@@ -677,7 +675,6 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
   }
 });
 
-// Mark as Sold / Update Status (supports PATCH, PUT, POST and both /ads/:id/status & /ads/:id/sold)
 const updateUserAdStatus = async (req, res) => {
   try {
     const adId = Number(req.params.id);
@@ -968,4 +965,101 @@ app.get(['/admin/overview', '/api/admin/overview'], requireAdmin, async (req, re
       safeQuery(`SELECT * FROM wallet_transactions ORDER BY id DESC LIMIT 100`)
     ]);
 
-    res.json({ ads, users, reports
+    res.json({ ads, users, reports, transactions, fcm_enabled: fcmEnabled });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch(['/admin/ads/:id/status', '/api/admin/ads/:id/status'], requireAdmin, async (req, res) => {
+  try {
+    const { status } = req.body;
+    const result = await pool.query(
+      `UPDATE ads SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [status, req.params.id]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete(['/admin/ads/:id', '/api/admin/ads/:id'], requireAdmin, async (req, res) => {
+  try {
+    const deleted = await deleteAdCascade(req.params.id);
+    if (deleted && deleted.user_id) {
+      await dispatchNotification({
+        userIds: [deleted.user_id],
+        title: 'Listing Removed by Admin',
+        message: `Your ad "${deleted.title}" was removed for policy compliance.`,
+        type: 'moderation',
+        referenceId: req.params.id
+      });
+    }
+    res.json({ success: true, deleted_id: req.params.id });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch(['/admin/users/:id/ban', '/api/admin/users/:id/ban'], requireAdmin, async (req, res) => {
+  try {
+    const { is_banned } = req.body;
+    const result = await pool.query(
+      `UPDATE users SET is_banned = $1 WHERE id = $2 RETURNING id, name, is_banned`,
+      [Boolean(is_banned), req.params.id]
+    );
+    res.json(result.rows[0] || { success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, async (req, res) => {
+  try {
+    const { user_id, title, body, message, type = 'announcement', reference_id = '' } = req.body;
+    const finalBody = body || message;
+    if (!title || !finalBody) return res.status(400).json({ error: 'title and body are required' });
+
+    const userIds = user_id ? [Number(user_id)] : null;
+    const stats = await dispatchNotification({
+      userIds,
+      title: title.trim(),
+      message: finalBody.trim(),
+      type,
+      referenceId: reference_id
+    });
+
+    res.json({
+      success: true,
+      target: userIds ? `user:${user_id}` : 'all_users',
+      in_app_saved: stats.stored,
+      fcm_pushed: stats.pushed,
+      fcm_enabled: fcmEnabled
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// START SERVER WITH DB RETRY
+// ==========================================
+async function startServer() {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Liyu Gebeya API v6.6 listening on 0.0.0.0:${PORT}`);
+  });
+
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      await initDb();
+      return;
+    } catch (err) {
+      console.error(`Database init attempt ${attempt}/5 failed:`, err.message);
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
+}
+
+startServer();
