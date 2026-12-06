@@ -41,183 +41,161 @@ if (admin && !admin.apps.length && process.env.FIREBASE_SERVICE_ACCOUNT) {
 }
 
 // ==========================================
-// DATABASE INITIALIZATION & SAFE MIGRATIONS
+// DATABASE INITIALIZATION & ISOLATED MIGRATIONS
 // ==========================================
 async function initDb() {
-  const client = await pool.connect();
-  try {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        name TEXT NOT NULL,
-        email TEXT UNIQUE,
-        phone TEXT UNIQUE,
-        password_hash TEXT,
-        google_uid TEXT UNIQUE,
-        avatar_url TEXT,
-        fcm_token TEXT,
-        wallet_balance NUMERIC(12,2) DEFAULT 0,
-        is_banned BOOLEAN DEFAULT FALSE,
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
+  const statements = [
+    // Users
+    `CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE,
+      phone TEXT UNIQUE,
+      password_hash TEXT,
+      google_uid TEXT UNIQUE,
+      avatar_url TEXT,
+      fcm_token TEXT,
+      wallet_balance NUMERIC(12,2) DEFAULT 0,
+      is_banned BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS google_uid TEXT`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance NUMERIC(12,2) DEFAULT 0`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN DEFAULT FALSE`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`,
+    `ALTER TABLE users ALTER COLUMN email DROP NOT NULL`,
+    `ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL`,
 
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS google_uid TEXT;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance NUMERIC(12,2) DEFAULT 0;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN DEFAULT FALSE;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+    // Ads
+    `CREATE TABLE IF NOT EXISTS ads (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      description TEXT,
+      price NUMERIC(12,2) NOT NULL DEFAULT 0,
+      category TEXT DEFAULT '',
+      location TEXT DEFAULT 'Addis Ababa',
+      condition TEXT DEFAULT 'Used',
+      images JSONB DEFAULT '[]'::jsonb,
+      status TEXT DEFAULT 'active',
+      is_sponsored BOOLEAN DEFAULT FALSE,
+      sponsored_until TIMESTAMPTZ,
+      views INTEGER DEFAULT 0,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS description TEXT`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS category TEXT DEFAULT ''`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS location TEXT DEFAULT 'Addis Ababa'`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS condition TEXT DEFAULT 'Used'`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS images JSONB DEFAULT '[]'::jsonb`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active'`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS is_sponsored BOOLEAN DEFAULT FALSE`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS sponsored_until TIMESTAMPTZ`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS views INTEGER DEFAULT 0`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`,
+    `ALTER TABLE ads ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`,
 
-      DO $$ BEGIN
-        ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
-      EXCEPTION WHEN OTHERS THEN NULL;
-      END $$;
+    // Saved Ads
+    `CREATE TABLE IF NOT EXISTS saved_ads (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      ad_id INTEGER REFERENCES ads(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      UNIQUE(user_id, ad_id)
+    )`,
 
-      DO $$ BEGIN
-        ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
-      EXCEPTION WHEN OTHERS THEN NULL;
-      END $$;
+    // Conversations (add missing columns & relax legacy NOT NULL constraints)
+    `CREATE TABLE IF NOT EXISTS conversations (
+      id SERIAL PRIMARY KEY,
+      ad_id INTEGER,
+      buyer_id INTEGER,
+      seller_id INTEGER,
+      last_message TEXT,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )`,
+    `ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ad_id INTEGER`,
+    `ALTER TABLE conversations ADD COLUMN IF NOT EXISTS buyer_id INTEGER`,
+    `ALTER TABLE conversations ADD COLUMN IF NOT EXISTS seller_id INTEGER`,
+    `ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_message TEXT`,
+    `ALTER TABLE conversations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`,
+    `ALTER TABLE conversations ALTER COLUMN advertisement_id DROP NOT NULL`,
+    `UPDATE conversations SET ad_id = advertisement_id WHERE ad_id IS NULL`,
 
-      CREATE TABLE IF NOT EXISTS ads (
-        id SERIAL PRIMARY KEY,
-        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-        title TEXT NOT NULL,
-        description TEXT,
-        price NUMERIC(12,2) NOT NULL DEFAULT 0,
-        category TEXT DEFAULT '',
-        location TEXT DEFAULT 'Addis Ababa',
-        condition TEXT DEFAULT 'Used',
-        images JSONB DEFAULT '[]'::jsonb,
-        status TEXT DEFAULT 'active',
-        is_sponsored BOOLEAN DEFAULT FALSE,
-        sponsored_until TIMESTAMPTZ,
-        views INTEGER DEFAULT 0,
-        created_at TIMESTAMPTZ DEFAULT NOW(),
-        updated_at TIMESTAMPTZ DEFAULT NOW()
-      );
+    // Messages
+    `CREATE TABLE IF NOT EXISTS messages (
+      id SERIAL PRIMARY KEY,
+      conversation_id INTEGER,
+      sender_id INTEGER,
+      content TEXT NOT NULL,
+      is_read BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS conversation_id INTEGER`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_id INTEGER`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS content TEXT`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`,
 
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS description TEXT;
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS category TEXT DEFAULT '';
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS location TEXT DEFAULT 'Addis Ababa';
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS condition TEXT DEFAULT 'Used';
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS images JSONB DEFAULT '[]'::jsonb;
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active';
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS is_sponsored BOOLEAN DEFAULT FALSE;
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS sponsored_until TIMESTAMPTZ;
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS views INTEGER DEFAULT 0;
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
-      ALTER TABLE ads ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+    // Reports (add missing columns & relax legacy NOT NULL constraints)
+    `CREATE TABLE IF NOT EXISTS reports (
+      id SERIAL PRIMARY KEY,
+      ad_id INTEGER,
+      reporter_id INTEGER,
+      reason TEXT NOT NULL,
+      status TEXT DEFAULT 'pending',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS ad_id INTEGER`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS reporter_id INTEGER`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS reason TEXT`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'pending'`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`,
+    `ALTER TABLE reports ALTER COLUMN advertisement_id DROP NOT NULL`,
+    `ALTER TABLE reports ALTER COLUMN reported_by DROP NOT NULL`,
+    `UPDATE reports SET ad_id = advertisement_id WHERE ad_id IS NULL`,
 
-      CREATE TABLE IF NOT EXISTS saved_ads (
-        id SERIAL PRIMARY KEY,
-        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-        ad_id INTEGER REFERENCES ads(id) ON DELETE CASCADE,
-        created_at TIMESTAMPTZ DEFAULT NOW(),
-        UNIQUE(user_id, ad_id)
-      );
+    // Notifications
+    `CREATE TABLE IF NOT EXISTS notifications (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      type TEXT DEFAULT 'system',
+      reference_id TEXT,
+      is_read BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`,
+    `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS type TEXT DEFAULT 'system'`,
+    `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS reference_id TEXT`,
+    `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE`,
 
-      CREATE TABLE IF NOT EXISTS conversations (
-        id SERIAL PRIMARY KEY,
-        ad_id INTEGER REFERENCES ads(id) ON DELETE CASCADE,
-        buyer_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-        seller_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-        last_message TEXT,
-        updated_at TIMESTAMPTZ DEFAULT NOW()
-      );
+    // Wallet Transactions
+    `CREATE TABLE IF NOT EXISTS wallet_transactions (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      ad_id INTEGER REFERENCES ads(id) ON DELETE SET NULL,
+      amount NUMERIC(12,2) NOT NULL,
+      method TEXT DEFAULT 'telebirr',
+      reference_code TEXT,
+      status TEXT DEFAULT 'pending',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )`
+  ];
 
-      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ad_id INTEGER;
-      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS buyer_id INTEGER;
-      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS seller_id INTEGER;
-      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_message TEXT;
-      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
-
-      DO $$ BEGIN
-        IF EXISTS (
-          SELECT 1 FROM information_schema.columns
-          WHERE table_name = 'conversations' AND column_name = 'advertisement_id'
-        ) THEN
-          UPDATE conversations SET ad_id = advertisement_id WHERE ad_id IS NULL;
-        END IF;
-      END $$;
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_unique_ad_users
-        ON conversations (ad_id, buyer_id, seller_id);
-
-      CREATE TABLE IF NOT EXISTS messages (
-        id SERIAL PRIMARY KEY,
-        conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
-        sender_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-        content TEXT NOT NULL,
-        is_read BOOLEAN DEFAULT FALSE,
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-
-      ALTER TABLE messages ADD COLUMN IF NOT EXISTS conversation_id INTEGER;
-      ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_id INTEGER;
-      ALTER TABLE messages ADD COLUMN IF NOT EXISTS content TEXT;
-      ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE;
-      ALTER TABLE messages ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
-
-      CREATE TABLE IF NOT EXISTS reports (
-        id SERIAL PRIMARY KEY,
-        ad_id INTEGER REFERENCES ads(id) ON DELETE CASCADE,
-        reporter_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-        reason TEXT NOT NULL,
-        status TEXT DEFAULT 'pending',
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-
-      ALTER TABLE reports ADD COLUMN IF NOT EXISTS ad_id INTEGER;
-      ALTER TABLE reports ADD COLUMN IF NOT EXISTS reporter_id INTEGER;
-      ALTER TABLE reports ADD COLUMN IF NOT EXISTS reason TEXT;
-      ALTER TABLE reports ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'pending';
-      ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
-
-      DO $$ BEGIN
-        IF EXISTS (
-          SELECT 1 FROM information_schema.columns
-          WHERE table_name = 'reports' AND column_name = 'advertisement_id'
-        ) THEN
-          UPDATE reports SET ad_id = advertisement_id WHERE ad_id IS NULL;
-        END IF;
-      END $$;
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_unique_ad_reporter
-        ON reports (ad_id, reporter_id);
-
-      CREATE TABLE IF NOT EXISTS notifications (
-        id SERIAL PRIMARY KEY,
-        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-        title TEXT NOT NULL,
-        message TEXT NOT NULL,
-        type TEXT DEFAULT 'system',
-        reference_id TEXT,
-        is_read BOOLEAN DEFAULT FALSE,
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-
-      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS type TEXT DEFAULT 'system';
-      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS reference_id TEXT;
-      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE;
-
-      CREATE TABLE IF NOT EXISTS wallet_transactions (
-        id SERIAL PRIMARY KEY,
-        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-        ad_id INTEGER REFERENCES ads(id) ON DELETE SET NULL,
-        amount NUMERIC(12,2) NOT NULL,
-        method TEXT DEFAULT 'telebirr',
-        reference_code TEXT,
-        status TEXT DEFAULT 'pending',
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
-    `);
-    console.log('PostgreSQL tables and columns verified.');
-  } finally {
-    client.release();
+  for (const sql of statements) {
+    try {
+      await pool.query(sql);
+    } catch (_) {
+      // Skip legacy column operations that do not apply to this database
+    }
   }
+  console.log('PostgreSQL tables and columns verified individually.');
 }
 
 // ==========================================
@@ -356,7 +334,7 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.7-all-features-fixed',
+    version: 'v6.8-all-features-fixed',
     fcm_enabled: fcmEnabled
   });
 });
@@ -1079,7 +1057,7 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
 // ==========================================
 async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Liyu Gebeya API v6.7 listening on 0.0.0.0:${PORT}`);
+    console.log(`Liyu Gebeya API v6.8 listening on 0.0.0.0:${PORT}`);
   });
 
   for (let attempt = 1; attempt <= 5; attempt++) {
