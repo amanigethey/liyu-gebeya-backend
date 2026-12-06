@@ -155,6 +155,9 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS conversation_id INTEGER;
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_id INTEGER;
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS content TEXT;
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE;
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
 
@@ -164,11 +167,26 @@ async function initDb() {
         reporter_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         reason TEXT NOT NULL,
         status TEXT DEFAULT 'pending',
-        created_at TIMESTAMPTZ DEFAULT NOW(),
-        UNIQUE(ad_id, reporter_id)
+        created_at TIMESTAMPTZ DEFAULT NOW()
       );
 
+      ALTER TABLE reports ADD COLUMN IF NOT EXISTS ad_id INTEGER;
+      ALTER TABLE reports ADD COLUMN IF NOT EXISTS reporter_id INTEGER;
+      ALTER TABLE reports ADD COLUMN IF NOT EXISTS reason TEXT;
       ALTER TABLE reports ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'pending';
+      ALTER TABLE reports ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
+
+      DO $$ BEGIN
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'reports' AND column_name = 'advertisement_id'
+        ) THEN
+          UPDATE reports SET ad_id = advertisement_id WHERE ad_id IS NULL;
+        END IF;
+      END $$;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_unique_ad_reporter
+        ON reports (ad_id, reporter_id);
 
       CREATE TABLE IF NOT EXISTS notifications (
         id SERIAL PRIMARY KEY,
@@ -338,7 +356,7 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.6-all-features-fixed',
+    version: 'v6.7-all-features-fixed',
     fcm_enabled: fcmEnabled
   });
 });
@@ -892,20 +910,32 @@ app.post(['/conversations/:id/messages', '/api/conversations/:id/messages'], aut
 // ==========================================
 app.post(['/ads/:id/report', '/api/ads/:id/report'], authenticateToken, async (req, res) => {
   try {
-    const { reason } = req.body;
-    await pool.query(
-      `INSERT INTO reports (ad_id, reporter_id, reason) VALUES ($1, $2, $3)
-       ON CONFLICT (ad_id, reporter_id) DO UPDATE SET reason = EXCLUDED.reason`,
-      [req.params.id, req.user.id, reason || 'Suspicious listing']
+    const adId = Number(req.params.id);
+    const reason = (req.body && req.body.reason) ? String(req.body.reason).trim() : 'Suspicious listing';
+
+    const existing = await pool.query(
+      `SELECT id FROM reports WHERE ad_id = $1 AND reporter_id = $2 LIMIT 1`,
+      [adId, req.user.id]
     );
+
+    if (existing.rows.length) {
+      await pool.query(`UPDATE reports SET reason = $1 WHERE id = $2`, [reason, existing.rows[0].id]);
+    } else {
+      await pool.query(
+        `INSERT INTO reports (ad_id, reporter_id, reason) VALUES ($1, $2, $3)`,
+        [adId, req.user.id, reason]
+      );
+    }
+
     const countRes = await pool.query(
-      `SELECT COUNT(DISTINCT reporter_id)::int AS total FROM reports WHERE ad_id = $1 AND status = 'pending'`,
-      [req.params.id]
+      `SELECT COUNT(DISTINCT reporter_id)::int AS total FROM reports WHERE ad_id = $1 AND COALESCE(status, 'pending') = 'pending'`,
+      [adId]
     );
+
     if (countRes.rows[0].total >= 3) {
       const adRes = await pool.query(
         `UPDATE ads SET status = 'under_review' WHERE id = $1 RETURNING user_id, title`,
-        [req.params.id]
+        [adId]
       );
       if (adRes.rows.length) {
         await dispatchNotification({
@@ -913,10 +943,11 @@ app.post(['/ads/:id/report', '/api/ads/:id/report'], authenticateToken, async (r
           title: 'Listing Under Review',
           message: `Your ad "${adRes.rows[0].title}" received multiple reports and is under review.`,
           type: 'moderation',
-          referenceId: req.params.id
+          referenceId: adId
         });
       }
     }
+
     res.json({ success: true, total_reports: countRes.rows[0].total });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1048,7 +1079,7 @@ app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, asy
 // ==========================================
 async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Liyu Gebeya API v6.6 listening on 0.0.0.0:${PORT}`);
+    console.log(`Liyu Gebeya API v6.7 listening on 0.0.0.0:${PORT}`);
   });
 
   for (let attempt = 1; attempt <= 5; attempt++) {
