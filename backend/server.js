@@ -125,12 +125,27 @@ async function initDb() {
         buyer_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         seller_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         last_message TEXT,
-        updated_at TIMESTAMPTZ DEFAULT NOW(),
-        UNIQUE(ad_id, buyer_id, seller_id)
+        updated_at TIMESTAMPTZ DEFAULT NOW()
       );
 
+      -- Safe migrations for older conversations tables missing ad_id / buyer_id / seller_id
+      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ad_id INTEGER;
+      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS buyer_id INTEGER;
+      ALTER TABLE conversations ADD COLUMN IF NOT EXISTS seller_id INTEGER;
       ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_message TEXT;
       ALTER TABLE conversations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+
+      DO $$ BEGIN
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_name = 'conversations' AND column_name = 'advertisement_id'
+        ) THEN
+          UPDATE conversations SET ad_id = advertisement_id WHERE ad_id IS NULL;
+        END IF;
+      END $$;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_unique_ad_users
+        ON conversations (ad_id, buyer_id, seller_id);
 
       CREATE TABLE IF NOT EXISTS messages (
         id SERIAL PRIMARY KEY,
@@ -262,23 +277,27 @@ async function dispatchNotification({ userIds = null, title, message, type = 'sy
   return { stored: targetRows.length, pushed: pushedCount };
 }
 
+// Fixed: Runs child cleanups outside a brittle transaction so optional/legacy columns never abort the ad deletion
 async function deleteAdCascade(adId) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query(`DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE ad_id = $1)`, [adId]).catch(() => {});
-    await client.query(`DELETE FROM conversations WHERE ad_id = $1`, [adId]).catch(() => {});
-    await client.query(`DELETE FROM reports WHERE ad_id = $1`, [adId]).catch(() => {});
-    await client.query(`DELETE FROM saved_ads WHERE ad_id = $1`, [adId]).catch(() => {});
-    const res = await client.query(`DELETE FROM ads WHERE id = $1 RETURNING id, user_id, title`, [adId]);
-    await client.query('COMMIT');
-    return res.rows[0] || null;
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
+  const numericId = Number(adId);
+  const cleanupSteps = [
+    { sql: `DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE ad_id = $1)`, params: [numericId] },
+    { sql: `DELETE FROM conversations WHERE ad_id = $1`, params: [numericId] },
+    { sql: `DELETE FROM reports WHERE ad_id = $1`, params: [numericId] },
+    { sql: `DELETE FROM saved_ads WHERE ad_id = $1`, params: [numericId] },
+    { sql: `UPDATE wallet_transactions SET ad_id = NULL WHERE ad_id = $1`, params: [numericId] }
+  ];
+
+  for (const step of cleanupSteps) {
+    try {
+      await pool.query(step.sql, step.params);
+    } catch (err) {
+      console.warn(`Cascade cleanup note (${step.sql.split(' ')[2]}):`, err.message);
+    }
   }
+
+  const res = await pool.query(`DELETE FROM ads WHERE id = $1 RETURNING id, user_id, title`, [numericId]);
+  return res.rows[0] || null;
 }
 
 // ==========================================
@@ -321,7 +340,7 @@ app.get(['/', '/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     service: 'liyu-gebeya-backend',
-    version: 'v6.5-full-sync',
+    version: 'v6.6-all-features-fixed',
     fcm_enabled: fcmEnabled
   });
 });
@@ -546,7 +565,7 @@ app.post(['/users/me/notifications/read-all', '/notifications/read-all', '/api/n
 });
 
 // ==========================================
-// ADVERTISEMENTS CRUD & SAVED ADS
+// ADVERTISEMENTS CRUD, STATUS (SOLD), REPOST & SAVED ADS
 // ==========================================
 app.get(['/ads', '/api/ads'], optionalAuth, async (req, res) => {
   try {
@@ -658,6 +677,33 @@ app.post(['/ads', '/api/ads'], authenticateToken, async (req, res) => {
   }
 });
 
+// Mark as Sold / Update Status (supports PATCH, PUT, POST and both /ads/:id/status & /ads/:id/sold)
+const updateUserAdStatus = async (req, res) => {
+  try {
+    const adId = Number(req.params.id);
+    if (!Number.isInteger(adId)) return res.status(400).json({ error: 'Invalid ad ID' });
+
+    const requestedStatus = (req.body && req.body.status) ? String(req.body.status).trim().toLowerCase() : 'sold';
+    const result = await pool.query(
+      `UPDATE ads
+       SET status = $1,
+           created_at = CASE WHEN $1 = 'active' THEN NOW() ELSE created_at END,
+           updated_at = NOW()
+       WHERE id = $2 AND user_id = $3
+       RETURNING *`,
+      [requestedStatus, adId, req.user.id]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Ad not found or unauthorized' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+app.patch(['/ads/:id/status', '/api/ads/:id/status', '/ads/:id/sold', '/api/ads/:id/sold'], authenticateToken, updateUserAdStatus);
+app.put(['/ads/:id/status', '/api/ads/:id/status', '/ads/:id/sold', '/api/ads/:id/sold'], authenticateToken, updateUserAdStatus);
+app.post(['/ads/:id/status', '/api/ads/:id/status', '/ads/:id/sold', '/api/ads/:id/sold'], authenticateToken, updateUserAdStatus);
+
 app.post(['/ads/:id/repost', '/api/ads/:id/repost'], authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
@@ -672,33 +718,12 @@ app.post(['/ads/:id/repost', '/api/ads/:id/repost'], authenticateToken, async (r
   }
 });
 
-app.patch(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
+const editAdHandler = async (req, res) => {
   try {
-    const { title, description, price, category, location, condition, status } = req.body;
-    const result = await pool.query(
-      `UPDATE ads SET
-         title = COALESCE($1, title),
-         description = COALESCE($2, description),
-         price = COALESCE($3, price),
-         category = COALESCE($4, category),
-         location = COALESCE($5, location),
-         condition = COALESCE($6, condition),
-         status = COALESCE($7, status),
-         created_at = CASE WHEN $7 = 'active' THEN NOW() ELSE created_at END,
-         updated_at = NOW()
-       WHERE id = $8 AND user_id = $9 RETURNING *`,
-      [title || null, description || null, price !== undefined ? Number(price) : null, category || null, location || null, condition || null, status || null, req.params.id, req.user.id]
-    );
-    if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
-    res.json(result.rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+    const { title, description, price, category, location, condition, status, images, image_url, image } = req.body;
+    const hasImages = images !== undefined || image_url !== undefined || image !== undefined;
+    const imgArray = hasImages ? normalizeImages(images, image_url, image) : null;
 
-app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
-  try {
-    const { title, description, price, category, location, condition, status } = req.body;
     const result = await pool.query(
       `UPDATE ads SET
          title = COALESCE($1, title),
@@ -708,24 +733,39 @@ app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
          location = COALESCE($5, location),
          condition = COALESCE($6, condition),
          status = COALESCE($7, status),
+         images = COALESCE($8::jsonb, images),
          created_at = CASE WHEN $7 = 'active' THEN NOW() ELSE created_at END,
          updated_at = NOW()
-       WHERE id = $8 AND user_id = $9 RETURNING *`,
-      [title || null, description || null, price !== undefined ? Number(price) : null, category || null, location || null, condition || null, status || null, req.params.id, req.user.id]
+       WHERE id = $9 AND user_id = $10 RETURNING *`,
+      [
+        title || null,
+        description !== undefined ? description : null,
+        price !== undefined ? Number(price) : null,
+        category !== undefined ? category : null,
+        location || null,
+        condition || null,
+        status || null,
+        imgArray ? JSON.stringify(imgArray) : null,
+        req.params.id,
+        req.user.id
+      ]
     );
     if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
-});
+};
+
+app.patch(['/ads/:id', '/api/ads/:id'], authenticateToken, editAdHandler);
+app.put(['/ads/:id', '/api/ads/:id'], authenticateToken, editAdHandler);
 
 app.delete(['/ads/:id', '/api/ads/:id'], authenticateToken, async (req, res) => {
   try {
     const check = await pool.query(`SELECT id FROM ads WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
     if (!check.rows.length) return res.status(404).json({ error: 'Ad not found' });
     await deleteAdCascade(req.params.id);
-    res.json({ success: true, id: req.params.id });
+    res.json({ success: true, id: Number(req.params.id) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -773,11 +813,22 @@ app.post(['/conversations', '/api/conversations'], authenticateToken, async (req
       return res.status(400).json({ error: 'Cannot message your own ad' });
     }
 
+    const existing = await pool.query(
+      `SELECT * FROM conversations WHERE ad_id = $1 AND buyer_id = $2 AND seller_id = $3 LIMIT 1`,
+      [adId, req.user.id, sellerId]
+    );
+
+    if (existing.rows.length) {
+      const updated = await pool.query(
+        `UPDATE conversations SET updated_at = NOW() WHERE id = $1 RETURNING *`,
+        [existing.rows[0].id]
+      );
+      return res.status(200).json(updated.rows[0]);
+    }
+
     const created = await pool.query(
       `INSERT INTO conversations (ad_id, buyer_id, seller_id)
        VALUES ($1, $2, $3)
-       ON CONFLICT (ad_id, buyer_id, seller_id)
-       DO UPDATE SET updated_at = NOW()
        RETURNING *`,
       [adId, req.user.id, sellerId]
     );
@@ -917,101 +968,4 @@ app.get(['/admin/overview', '/api/admin/overview'], requireAdmin, async (req, re
       safeQuery(`SELECT * FROM wallet_transactions ORDER BY id DESC LIMIT 100`)
     ]);
 
-    res.json({ ads, users, reports, transactions, fcm_enabled: fcmEnabled });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.patch(['/admin/ads/:id/status', '/api/admin/ads/:id/status'], requireAdmin, async (req, res) => {
-  try {
-    const { status } = req.body;
-    const result = await pool.query(
-      `UPDATE ads SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
-      [status, req.params.id]
-    );
-    if (!result.rows.length) return res.status(404).json({ error: 'Ad not found' });
-    res.json(result.rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.delete(['/admin/ads/:id', '/api/admin/ads/:id'], requireAdmin, async (req, res) => {
-  try {
-    const deleted = await deleteAdCascade(req.params.id);
-    if (deleted && deleted.user_id) {
-      await dispatchNotification({
-        userIds: [deleted.user_id],
-        title: 'Listing Removed by Admin',
-        message: `Your ad "${deleted.title}" was removed for policy compliance.`,
-        type: 'moderation',
-        referenceId: req.params.id
-      });
-    }
-    res.json({ success: true, deleted_id: req.params.id });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.patch(['/admin/users/:id/ban', '/api/admin/users/:id/ban'], requireAdmin, async (req, res) => {
-  try {
-    const { is_banned } = req.body;
-    const result = await pool.query(
-      `UPDATE users SET is_banned = $1 WHERE id = $2 RETURNING id, name, is_banned`,
-      [Boolean(is_banned), req.params.id]
-    );
-    res.json(result.rows[0] || { success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post(['/admin/notifications', '/api/admin/notifications'], requireAdmin, async (req, res) => {
-  try {
-    const { user_id, title, body, message, type = 'announcement', reference_id = '' } = req.body;
-    const finalBody = body || message;
-    if (!title || !finalBody) return res.status(400).json({ error: 'title and body are required' });
-
-    const userIds = user_id ? [Number(user_id)] : null;
-    const stats = await dispatchNotification({
-      userIds,
-      title: title.trim(),
-      message: finalBody.trim(),
-      type,
-      referenceId: reference_id
-    });
-
-    res.json({
-      success: true,
-      target: userIds ? `user:${user_id}` : 'all_users',
-      in_app_saved: stats.stored,
-      fcm_pushed: stats.pushed,
-      fcm_enabled: fcmEnabled
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ==========================================
-// START SERVER WITH DB RETRY
-// ==========================================
-async function startServer() {
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Liyu Gebeya API v6.5 listening on 0.0.0.0:${PORT}`);
-  });
-
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    try {
-      await initDb();
-      return;
-    } catch (err) {
-      console.error(`Database init attempt ${attempt}/5 failed:`, err.message);
-      await new Promise(r => setTimeout(r, 3000));
-    }
-  }
-}
-
-startServer();
+    res.json({ ads, users, reports
